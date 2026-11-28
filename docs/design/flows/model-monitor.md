@@ -27,6 +27,8 @@ Conversation metadata is optional across all components. An opaque `conversation
 
 Subscriptions with `include_opencode_context: true` also receive `opencode_context` events. Older clients do not receive them. The host OpenCode plugin observes actual provider sends and replies for sessions bound to current Zoe runs. It publishes ordered instruction and message text, including tool-call and tool-result text only when part of the observed model input or output. It does not publish provider envelopes, tool schemas, credentials, transport headers, generation settings, usage, or binary attachments. Apply credential filtering and the existing Worker text limit. Unsupported or incomplete observations are marked rather than reconstructed from stored session history; a reference to previous context does not imply earlier context was resent.
 
+OpenCode requests may instead carry `request_spans`: ordered `{role,start,end,complete}` entries pointing into `payload.text` by half-open UTF-8 byte offsets. A span covers message content, not its role label. Only a verified prefix of the observed blocks is indexed; a partial span can only be the last span. If boundaries cannot be verified after filtering, omit them. Do not duplicate request text in metadata or raise the capture limits.
+
 ## Required behavior
 
 Opening the monitor subscribes; closing its window unsubscribes. Minimizing the window does not unsubscribe. Authorization is limited to the authenticated owner's existing WebSocket upgrade scope; no additional scope or credential is introduced. Channel failure does not change voice or the durable event stream.
@@ -42,6 +44,8 @@ The live state (connecting, subscribing, live, idle) is shown in the native wind
 Each event card shows one metadata row: `Request` or `Reply` as words (replies left, requests right), the component name as a pill, the time, and a short call ID that is unique among the displayed call IDs; the full call ID is available on hover and to accessibility. Metadata text is selectable for standard copy; the metadata has no copy action. The payload has its own copy action, which copies the complete formatted JSON and shows a brief confirmation only after the copy succeeds.
 
 Mark a known fresh request with a new-conversation separator; continuations stay in that conversation, and unknown starts do not get a separator. Within a known conversation, default to newly appended request messages only when a complete prior visible request is an exact ordered prefix of the current complete request and no gap intervenes. Otherwise show the observed request snapshot. The original observed payload remains available for expansion and copying. Hiding repeated context is not truncation. Show actual truncation and incomplete capture separately; a gap marker is neither and never starts a conversation.
+
+For OpenCode requests with verified spans, compare only the exact common leading complete blocks of consecutive requests in the same conversation. A partial or unindexed tail does not invalidate earlier verified blocks; always show the remaining observed text. A shortened reply does not invalidate the request baseline. Never imply that new content outside the capture limit was received. Parse complete tool JSON per block; keep a partial tool JSON block literal rather than parsing fragments within it.
 
 Recall appears in Overview and its own tab. Its request and reply use the same call ID and show the actual [Recall](memory.md) query and the successful retrieval text prepared for voice, subject to the monitor's usual filtering and limits. A successful empty search has an empty reply. Fallback speech is not a retrieval result, and a monitor reply does not acknowledge playback.
 
@@ -64,3 +68,5 @@ The existing WebSocket endpoint and routing are implemented in [client WebSocket
 ## Verification obligations
 
 Verify Settings opens an independent monitor window, subscription acknowledgement precedes events, sequence and gap presentation, unsubscribe on close, reconnect gap and resubscription, bounded live-only behavior, owner-only upgrade authorization, and unchanged voice and durable `/v1/events` behavior. Verify fresh versus unknown boundaries, append-only display and fallback across gaps or changed snapshots, unchanged copy, independent truncation and incomplete markers, and metadata-only loss diagnostics. The UI must not claim token streaming, raw Worker provider requests, or complete coverage. Follow the [acceptance boundary](../../development.md#evidence-and-acceptance).
+
+For OpenCode, verify consecutive requests with a long tool result, a cropped tool block, UTF-8 boundaries, and unchanged full view and copy.
