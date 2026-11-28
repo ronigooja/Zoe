@@ -213,6 +213,8 @@ final class ModelMonitorSpanTests: XCTestCase {
                                       payload: .object(["text": .string(text)]), truncated: false, requestSpans: spans)
         // Worker events keep the generic renderer: no structure interpretation.
         XCTAssertFalse(value.rendersEmbeddedJSON)
-        XCTAssertTrue(value.readableText(embeddedJSON: false).hasPrefix("Tool call:\n"))
+        XCTAssertNil(value.requestSpans)
+        XCTAssertEqual(value.readableText(embeddedJSON: false), ModelMonitorPayloadText.render(.object(["text": .string(text)])))
+        XCTAssertTrue(value.readableText(embeddedJSON: false).contains(#"{"path":"/fixture/one.txt""#))
     }
 }
