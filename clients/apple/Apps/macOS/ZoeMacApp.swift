@@ -202,7 +202,10 @@ struct ZoeMacApp {
             window.center()
             modelMonitorWindow = window
             modelMonitorCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.modelMonitorLocalAPI.stop() }
+                MainActor.assumeIsolated {
+                    self?.modelMonitorLocalAPI.stop()
+                    self?.modelMonitor.clear()
+                }
                 Task { @MainActor [weak self] in await self?.modelMonitor.dismiss() }
             }
         }
