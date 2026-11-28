@@ -58,7 +58,9 @@ public final class ModelMonitorLocalAPI: ObservableObject {
     }
 
     private func accept(_ connection: NWConnection, snapshot: @escaping @MainActor () -> Data) {
-        guard connections.count < connectionLimit else {
+        guard case let .hostPort(host, _) = connection.endpoint,
+              host == NWEndpoint.Host("127.0.0.1"),
+              connections.count < connectionLimit else {
             connection.cancel()
             return
         }
@@ -92,7 +94,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
 
     private func respond(_ id: UUID, status: String, body: Data) {
         guard let connection = connections[id] else { return }
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
         connection.send(content: response, completion: .contentProcessed { [weak self] _ in
@@ -120,6 +122,7 @@ enum ModelMonitorLocalRequest {
                 (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45
             }), !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return false }
             if name == "origin" || name == "transfer-encoding" || name == "content-length" { return false }
+            if name == "sec-fetch-site" && value.lowercased() != "same-origin" && value.lowercased() != "none" { return false }
             if name == "host" {
                 hosts += 1
                 if value.lowercased() != "127.0.0.1:47873" { return false }
