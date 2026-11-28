@@ -18,7 +18,7 @@ func TestModelMonitorSubscription(t *testing.T) {
 	_, base, key := clientSocketFixture(t, nil)
 	c := dialClientSocket(t, base, key, "")
 	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub-1"}`)
-	if f := readClientSocket(t, c); string(f["type"]) != `"subscribed"` {
+	if f := readClientSocket(t, c); string(f["type"]) != `"subscribed"` || f["server_request_delta"] != nil {
 		t.Fatalf("ack: %s", f)
 	}
 	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "call", Time: time.Now().UTC(), Type: "request", Payload: json.RawMessage(`{"a":1}`)})
@@ -79,16 +79,19 @@ func TestModelMonitorDropsSpansBeforePayloadOrCaptureFlagsToFitFrame(t *testing.
 	payload := json.RawMessage(`{"text":"user:\nhello\n\nassistant:\nh"}`)
 	event := modelmonitor.Event{Component: "opencode_context", CallID: "call", Type: "request", Time: time.Now().UTC(),
 		Payload: payload, ConversationID: "conversation", Truncated: true, Incomplete: true}
-	base, _ := json.Marshal(m.eventFrame(1, 4096, event))
+	baseFrame, _ := m.eventFrame(1, 4096, event)
+	base, _ := json.Marshal(baseFrame)
 	event.RequestSpans = []modelmonitor.RequestSpan{
 		{Role: "user", Start: 6, End: 11, Complete: true},
 		{Role: "assistant", Start: 24, End: 25},
 	}
-	full := m.eventFrame(1, 4096, event)["event"].(modelmonitor.Event)
+	fullFrame, _ := m.eventFrame(1, 4096, event)
+	full := fullFrame["event"].(modelmonitor.Event)
 	if len(full.RequestSpans) != 2 {
 		t.Fatal("available frame space lost request spans")
 	}
-	trimmed, _ := json.Marshal(m.eventFrame(1, int64(len(base)), event))
+	trimmedFrame, _ := m.eventFrame(1, int64(len(base)), event)
+	trimmed, _ := json.Marshal(trimmedFrame)
 	if !bytes.Equal(base, trimmed) {
 		t.Fatal("optional spans displaced the original payload or flags")
 	}
@@ -107,13 +110,16 @@ func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
 	})
 	s, base, key := clientSocketFixture(t, nil)
 	c := dialClientSocket(t, base, key, "")
-	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub"}`)
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","server_request_delta":true}`)
 	_ = readClientSocket(t, c)
+	request := monitorDeltaMessageEvent("worker", "conversation", "private-request")
+	modelmonitor.Publish(request)
+	assertMonitorDelta(t, readClientSocket(t, c)["event"], nil)
 	s.clientSockets.mu.Lock()
 	socket := s.clientSockets.devices["instance"]
 	s.clientSockets.mu.Unlock()
 	socket.writeMu.Lock()
-	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "call", Time: time.Now().UTC(), Type: "request", Payload: json.RawMessage(`"private-request"`)})
+	modelmonitor.Publish(request)
 	// Wait for the monitor to consume the queued event while the writer is busy.
 	time.Sleep(100 * time.Millisecond)
 	done := make(chan error, 1)
@@ -136,10 +142,14 @@ func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
 	if !strings.Contains(output.String(), "stage=writer reason=admission_blocked") || strings.Contains(output.String(), "private-request") {
 		t.Fatal("missing or unsafe monitor writer diagnostic")
 	}
-	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "call", Time: time.Now().UTC(), Type: "response"})
-	if f := readClientSocket(t, c); string(f["type"]) != `"event"` || string(f["sequence"]) != "2" {
+	modelmonitor.Publish(request)
+	if f := readClientSocket(t, c); string(f["type"]) != `"event"` || string(f["sequence"]) != "3" {
 		t.Fatalf("subscription did not survive: %s", f)
+	} else {
+		assertMonitorDelta(t, f["event"], nil)
 	}
+	modelmonitor.Publish(request)
+	assertMonitorDelta(t, readClientSocket(t, c)["event"], &monitorRequestDelta{3, 1, "messages"})
 	writeClientSocket(t, c, `{"channel":"unknown"}`)
 	if f := readClientSocket(t, c); string(f["channel"]) != `"transport"` {
 		t.Fatalf("socket unusable: %s", f)
