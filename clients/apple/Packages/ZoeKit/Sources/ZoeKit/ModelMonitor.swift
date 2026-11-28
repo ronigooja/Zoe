@@ -331,6 +331,21 @@ public struct ModelMonitorFeed: Equatable, Sendable {
         isolated.clear()
     }
 
+    public func localSnapshot(component: String? = nil) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let entries = component.map { visibleEntries(component: $0) } ?? (shared.entries + isolated.entries).sorted { $0.id < $1.id }
+        var last: Int?
+        let records = entries.compactMap { entry -> ModelMonitorLocalRecord? in
+            guard entry.id != last else { return nil }
+            last = entry.id
+            return ModelMonitorLocalRecord(entry)
+        }
+        return try encoder.encode(ModelMonitorLocalSnapshot(entries: records,
+            droppedShared: component == nil || !ModelMonitorChannel.overviewExcludedComponents.contains(component ?? "") ? shared.droppedCount : 0,
+            droppedOpenCode: component == nil || ModelMonitorChannel.overviewExcludedComponents.contains(component ?? "") ? isolated.droppedCount : 0))
+    }
+
     /// `component` is the selected tab: `nil` for Overview, otherwise the component name.
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
         buffer(for: component).visibleEntries(component: component)
@@ -351,6 +366,64 @@ public struct ModelMonitorFeed: Equatable, Sendable {
     private func buffer(for component: String?) -> ModelMonitorBuffer {
         if let component, ModelMonitorChannel.overviewExcludedComponents.contains(component) { return isolated }
         return shared
+    }
+}
+
+private struct ModelMonitorLocalSnapshot: Encodable {
+    let entries: [ModelMonitorLocalRecord]
+    let droppedShared: Int
+    let droppedOpenCode: Int
+
+    enum CodingKeys: String, CodingKey {
+        case entries
+        case droppedShared = "dropped_shared"
+        case droppedOpenCode = "dropped_opencode"
+    }
+}
+
+private struct ModelMonitorLocalRecord: Encodable {
+    let id: Int
+    let type: String
+    let component: String?
+    let callID: String?
+    let time: Date?
+    let payload: JSONValue?
+    let truncated: Bool?
+    let incomplete: Bool?
+    let conversationID: String?
+    let conversationStart: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, component, time, payload, truncated, incomplete
+        case callID = "call_id"
+        case conversationID = "conversation_id"
+        case conversationStart = "conversation_start"
+    }
+
+    init(_ entry: ModelMonitorEntry) {
+        id = entry.id
+        switch entry.kind {
+        case .gap:
+            type = "gap"
+            component = nil
+            callID = nil
+            time = nil
+            payload = nil
+            truncated = nil
+            incomplete = nil
+            conversationID = nil
+            conversationStart = nil
+        case let .event(event):
+            type = event.kind.rawValue
+            component = event.component
+            callID = event.callID
+            time = event.time
+            payload = event.payload
+            truncated = event.truncated
+            incomplete = event.incomplete
+            conversationID = event.conversationID
+            conversationStart = event.conversationStart
+        }
     }
 }
 

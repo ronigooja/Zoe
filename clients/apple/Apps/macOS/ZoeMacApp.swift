@@ -23,6 +23,7 @@ struct ZoeMacApp {
     private var modelMonitorCloseObserver: NSObjectProtocol?
     private var modelMonitorTitleCancellable: AnyCancellable?
     private let modelMonitor = ModelMonitorModel()
+    private let modelMonitorLocalAPI = ModelMonitorLocalAPI()
     private var textInputWindow: NSWindow?
     private var historyWindow: NSWindow?
     private let historyStore = UISurfaceHistoryStore(root: UISurfaceHistoryStore.defaultRoot())
@@ -201,6 +202,7 @@ struct ZoeMacApp {
             window.center()
             modelMonitorWindow = window
             modelMonitorCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.modelMonitorLocalAPI.stop() }
                 Task { @MainActor [weak self] in await self?.modelMonitor.dismiss() }
             }
         }
@@ -208,6 +210,9 @@ struct ZoeMacApp {
         if modelMonitorWindow?.isMiniaturized == true { modelMonitorWindow?.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         modelMonitorWindow?.makeKeyAndOrderFront(nil)
+        modelMonitorLocalAPI.start { [weak modelMonitor = self.modelMonitor] component in
+            modelMonitor?.localSnapshot(component: component) ?? Data(#"{"entries":[],"dropped_shared":0,"dropped_opencode":0}"#.utf8)
+        }
         Task { await modelMonitor.present(model.modelMonitorChannel) }
     }
 }

@@ -34,6 +34,10 @@ public enum ModelMonitorTab: Hashable, Sendable {
 
     public init() {}
 
+    public func localSnapshot(component: String?) -> Data? {
+        try? feed.localSnapshot(component: component)
+    }
+
     public func present(_ channel: ModelMonitorChannel?) async {
         presented = true
         await follow(channel)
@@ -54,9 +58,10 @@ public enum ModelMonitorTab: Hashable, Sendable {
         guard presented, current == generation, let next else { return }
         channel = next
         let updates = await next.begin()
+        guard presented, current == generation, channel === next else { return }
         consumer = Task { [weak self] in
             for await update in updates {
-                guard let self else { return }
+                guard let self, self.generation == current, self.presented, !Task.isCancelled else { return }
                 self.apply(update)
             }
         }
