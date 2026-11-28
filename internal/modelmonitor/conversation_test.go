@@ -25,3 +25,36 @@ func TestStructuredRequestUsesExistingBudgetWithoutReplacingPayload(t *testing.T
 		}
 	}
 }
+
+func TestOpenCodeRequestSpansValidateAndCopyWithoutChangingPayload(t *testing.T) {
+	s := SubscribeWithOpenCodeContext()
+	defer s.Close()
+	payload := json.RawMessage(`{"text":"user:\n好\n\nTool result:\n界"}`)
+	for _, tc := range []struct {
+		name      string
+		spans     []RequestSpan
+		truncated bool
+		valid     bool
+	}{
+		{"unindexed tail", []RequestSpan{{"user", 6, 9, true}}, false, true},
+		{"partial tail", []RequestSpan{{"user", 6, 9, true}, {"tool_result", 24, 27, false}}, true, true},
+		{"wrong role", []RequestSpan{{"developer", 6, 9, true}}, false, false},
+		{"noncontiguous", []RequestSpan{{"tool_result", 24, 27, true}}, false, false},
+		{"nonterminal partial", []RequestSpan{{"user", 6, 9, false}}, true, false},
+		{"unmarked truncation", []RequestSpan{{"user", 6, 9, true}, {"tool_result", 24, 27, false}}, false, false},
+		{"mid-code-point", []RequestSpan{{"user", 6, 8, true}}, false, false},
+		{"out of bounds", []RequestSpan{{"user", 6, 100, true}}, false, false},
+		{"negative", []RequestSpan{{"user", -1, -1, true}}, false, false},
+	} {
+		Publish(Event{Component: "opencode_context", CallID: "call", Type: "request", Time: time.Now(), Payload: payload,
+			Truncated: tc.truncated, RequestSpans: tc.spans})
+		tc.spans[0].Role = "changed after publish"
+		e := (<-s.Events).Event
+		if string(e.Payload) != string(payload) || e.Truncated != tc.truncated || e.Incomplete {
+			t.Fatalf("%s: optional spans changed payload or flags", tc.name)
+		}
+		if tc.valid && (len(e.RequestSpans) != len(tc.spans) || e.RequestSpans[0].Role != "user") || !tc.valid && len(e.RequestSpans) != 0 {
+			t.Fatalf("%s: spans were not validated or copied", tc.name)
+		}
+	}
+}

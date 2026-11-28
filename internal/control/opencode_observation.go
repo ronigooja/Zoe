@@ -27,6 +27,7 @@ type openCodeObservation struct {
 	ConversationStart bool                          `json:"conversation_start,omitempty"`
 	Incomplete        bool                          `json:"incomplete,omitempty"`
 	RequestMessages   []modelmonitor.RequestMessage `json:"request_messages,omitempty"`
+	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
 }
 
 var openCodeObservationID = regexp.MustCompile(`^(?:[a-f0-9]{32}|[a-f0-9]{64})$`)
@@ -77,7 +78,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "request_spans": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -88,6 +89,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		reject("invalid_observation", "invalid request", http.StatusBadRequest)
 		return
 	}
+	originalText := in.Text
 	for _, secret := range []string{s.cfg.RunnerToken, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")} {
 		if secret != "" {
 			in.Text = strings.ReplaceAll(in.Text, secret, "[redacted]")
@@ -107,6 +109,11 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		}
 		in.Truncated = true
 	}
+	// Never apply offsets for the original text to changed text. The payload
+	// remains usable without optional structural metadata.
+	if in.Text != originalText {
+		in.RequestSpans = nil
+	}
 	payload, _ := json.Marshal(map[string]any{"text": in.Text})
 	if !modelmonitor.RequestMessagesWithinBudget(len(payload), 8192, in.RequestMessages) || !matchesOpenCodeText(in.Text, in.RequestMessages) {
 		in.RequestMessages = nil
@@ -116,7 +123,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		in.ConversationStart = false
 	}
 	modelmonitor.PublishFor(in.Generation, modelmonitor.Event{Component: "opencode_context", CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
-		ConversationID: in.ConversationID, ConversationStart: in.ConversationStart, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages})
+		ConversationID: in.ConversationID, ConversationStart: in.ConversationStart, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
 
 const textLimit = 8192
+const ingressLimit = 56 * 1024
 const scanLimit = 512 * 1024
 const queueLimit = 32
 const encoder = new TextEncoder()
@@ -91,17 +92,29 @@ function structuredText(value) {
   return parts.join("\n")
 }
 
-// Derive ordered role/text blocks only from the actual outbound JSON. A
-// reference-only delta, unsupported item, or attachment is not a full snapshot.
+// Derive ordered blocks from the outbound JSON. Stop indexing at the first
+// unsupported block, but retain the independently flattened display text.
 export function requestCapture(body) {
   const text = requestText(body)
   if (text === undefined || referencesContext(body)) return { text, incomplete: true }
   const blocks = []
   const add = (role, text, label = role) => blocks.push({ role, text, label })
-  const partial = () => ({ text, incomplete: true })
-  function addCall(call, args) {
+  const partial = () => {
+    const prefix = []
+    let offset = 0
+    for (const block of blocks) {
+      const end = matchingBlockEnd(text, offset, block.label, block.text, prefix.length > 0)
+      if (end === undefined) break
+      prefix.push(block)
+      offset = end
+    }
+    return { text, incomplete: true, ...(prefix.length ? { blocks: prefix } : {}) }
+  }
+  function addCall(call, args, renderEmpty = false) {
     if (typeof call?.name !== "string" || typeof args !== "string") return false
-    add("tool_call", toolText(call.name, args), "Tool call")
+    const text = toolText(call.name, args)
+    if (!text && !renderEmpty) return false
+    add("tool_call", text, "Tool call")
     return true
   }
   const chat = Array.isArray(body.messages)
@@ -116,7 +129,7 @@ export function requestCapture(body) {
   } else for (const item of items) {
     if (!item || typeof item !== "object") return partial()
     if (!chat && (item.type === "function_call" || item.type === "custom_tool_call")) {
-      if (!addCall(item, item.arguments ?? item.input)) return partial()
+      if (!addCall(item, item.arguments ?? item.input, true)) return partial()
     } else if (!chat && (item.type === "function_call_output" || item.type === "custom_tool_call_output")) {
       const result = structuredText(item.output)
       if (result === undefined) return partial()
@@ -139,22 +152,40 @@ export function requestCapture(body) {
   }
   // The additional representation cannot reveal text missing from the
   // established payload. Empty or ambiguously lowered requests stay unknown.
-  if (!blocks.length || flattenBlocks(blocks) !== text) return partial()
+  if (!blocks.length || flattenBlocks(blocks) !== text) return { text, incomplete: true }
   return { text, blocks, incomplete: false }
 }
 
 const flattenBlocks = blocks => blocks.map(({ label, text }) => `${label}:\n${text}`).join("\n\n")
 
-function safeRequestMessages(blocks, text, secrets) {
-  if (!blocks) return undefined
-  const cleaned = blocks.map(block => ({ ...block, text: clean(block.text, secrets) }))
-  // A credential matched across block boundaries must not reappear in the
-  // per-message version. Count both representations against the same budget.
-  if (flattenBlocks(cleaned) !== text) return undefined
-  const messages = cleaned.map(({ role, text }) => ({ role, text }))
-  const bytes = encoder.encode(JSON.stringify({ text })).length +
-    encoder.encode(JSON.stringify({ request_messages: messages })).length - 1
-  return bytes <= textLimit ? messages : undefined
+function matchingBlockEnd(text, offset, label, content, continued) {
+  const block = `${continued ? "\n\n" : ""}${label}:\n${content}`
+  const end = offset + block.length
+  if (text.startsWith(block, offset) && (end === text.length || text.startsWith("\n\n", end))) return end
+}
+
+export function requestSpans(blocks, redacted, payload, secrets) {
+  const spans = []
+  const available = encoder.encode(payload.text).length
+  let metaBytes = ',"request_spans":[]'.length, offset = 0, bytes = 0
+  for (const block of blocks ?? []) {
+    const content = clean(block.text, secrets)
+    // Filtering can cross a label or a block boundary. Index only content
+    // that still matches the independently filtered display at that position.
+    const next = matchingBlockEnd(redacted, offset, block.label, content, spans.length > 0)
+    if (next === undefined) break
+    const start = bytes + (spans.length ? 2 : 0) + block.label.length + 2
+    const end = start + encoder.encode(content).length
+    if (start > available || (start === available && end > available)) break
+    const span = { role: block.role, start, end: Math.min(end, available), complete: end <= available }
+    metaBytes += (spans.length ? 1 : 0) + JSON.stringify(span).length // ASCII-only metadata
+    if (metaBytes > textLimit) break
+    spans.push(span)
+    if (end >= available) break
+    offset = next
+    bytes = end
+  }
+  return spans.length ? spans : undefined
 }
 
 function finalText(body) {
@@ -335,8 +366,8 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata } = value
-        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true } : undefined
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, request_spans } = value
+        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: request_spans === true } : undefined
       }).catch(() => undefined)
       leases.set(session, { expires: now + 750, pending })
       return pending
@@ -357,16 +388,18 @@ export default {
     }
     function publish(call, type, value, incomplete = false, blocks, scanTruncated = false) {
       if (!call || queue.length >= queueLimit || stop.signal.aborted) return
-      const payload = bounded(clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets))
+      const redacted = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
+      const payload = bounded(redacted)
       const metadata = call.lease.conversationMetadata
       const body = { ...call.lease.fields, call_id: call.id, type, text: payload.text, truncated: payload.truncated || scanTruncated || (!metadata && incomplete) }
       if (metadata) {
         if (call.conversation) body.conversation_id = call.conversation
         if (incomplete) body.incomplete = true
-        if (type === "request" && !incomplete && !body.truncated) {
-          const messages = safeRequestMessages(blocks, payload.text, secrets)
-          if (messages) body.request_messages = messages
-        }
+      }
+      if (call.lease.requestSpans && type === "request" && blocks) {
+        const spans = requestSpans(blocks, redacted, payload, secrets)
+        if (spans) body.request_spans = spans
+        if (spans && encoder.encode(JSON.stringify(body)).length > ingressLimit) delete body.request_spans
       }
       queue.push({ session: call.session, body })
       void drain()

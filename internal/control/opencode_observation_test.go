@@ -33,6 +33,10 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("GET: %d", w.Code)
 	}
+	var caps map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" {
+		t.Fatal("GET did not advertise request spans separately")
+	}
 	var in openCodeObservation
 	if err := json.Unmarshal(w.Body.Bytes(), &in); err != nil {
 		t.Fatal(err)
@@ -75,6 +79,33 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 			}
 		default:
 			t.Fatal("missing metadata event")
+		}
+	}
+	in.RequestMessages = nil
+	for _, tc := range []struct {
+		name, text, wantText string
+		end, count           int
+		truncated            bool
+	}{
+		{"verified prefix", "user:\n好\n\nTool result:\n{}", "user:\n好\n\nTool result:\n{}", 9, 1, false},
+		{"truncated separator", "user:\n好\n", "user:\n好\n", 9, 1, true},
+		{"not UTF-8 boundary", "user:\n好", "user:\n好", 8, 0, false},
+		{"server credential filter", "user:\nBearer fixture-credential", "user:\n[redacted]", len("user:\nBearer fixture-credential"), 0, false},
+	} {
+		in.Text, in.Truncated = tc.text, tc.truncated
+		in.RequestSpans = []modelmonitor.RequestSpan{{Role: "user", Start: 6, End: tc.end, Complete: true}}
+		if code := post().Code; code != 204 {
+			t.Fatalf("%s: POST %d", tc.name, code)
+		}
+		select {
+		case item := <-sub.Events:
+			e := item.Event
+			var payload map[string]string
+			if json.Unmarshal(e.Payload, &payload) != nil || len(payload) != 1 || payload["text"] != tc.wantText || len(e.RequestSpans) != tc.count || e.Truncated != tc.truncated {
+				t.Fatalf("%s: payload or spans changed unexpectedly", tc.name)
+			}
+		default:
+			t.Fatalf("%s: missing event", tc.name)
 		}
 	}
 	if code := request("GET", "session", "other", nil).Code; code != 409 {

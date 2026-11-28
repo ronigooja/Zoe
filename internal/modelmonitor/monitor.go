@@ -21,6 +21,7 @@ type Event struct {
 	ConversationStart bool             `json:"conversation_start,omitempty"`
 	Incomplete        bool             `json:"incomplete,omitempty"`
 	RequestMessages   []RequestMessage `json:"request_messages,omitempty"`
+	RequestSpans      []RequestSpan    `json:"request_spans,omitempty"`
 }
 
 // Bound memory even when callers supply an unexpectedly large payload.

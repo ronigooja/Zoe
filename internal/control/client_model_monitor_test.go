@@ -74,6 +74,26 @@ func TestModelMonitorOptionalMessagesDoNotExpandSmallFrames(t *testing.T) {
 	}
 }
 
+func TestModelMonitorDropsSpansBeforePayloadOrCaptureFlagsToFitFrame(t *testing.T) {
+	m := monitorSubscription{id: "sub"}
+	payload := json.RawMessage(`{"text":"user:\nhello\n\nassistant:\nh"}`)
+	event := modelmonitor.Event{Component: "opencode_context", CallID: "call", Type: "request", Time: time.Now().UTC(),
+		Payload: payload, ConversationID: "conversation", Truncated: true, Incomplete: true}
+	base, _ := json.Marshal(m.eventFrame(1, 4096, event))
+	event.RequestSpans = []modelmonitor.RequestSpan{
+		{Role: "user", Start: 6, End: 11, Complete: true},
+		{Role: "assistant", Start: 24, End: 25},
+	}
+	full := m.eventFrame(1, 4096, event)["event"].(modelmonitor.Event)
+	if len(full.RequestSpans) != 2 {
+		t.Fatal("available frame space lost request spans")
+	}
+	trimmed, _ := json.Marshal(m.eventFrame(1, int64(len(base)), event))
+	if !bytes.Equal(base, trimmed) {
+		t.Fatal("optional spans displaced the original payload or flags")
+	}
+}
+
 func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
 	diagnostics.Flush()
 	var output bytes.Buffer

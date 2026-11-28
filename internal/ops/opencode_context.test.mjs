@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import plugin, { bounded, clean, readResponse, requestCapture, requestText, responseText } from "./opencode_context.mjs"
+import plugin, { bounded, clean, readResponse, requestCapture, requestSpans, requestText, responseText } from "./opencode_context.mjs"
 
 test("uses the actual request text in order without protocol fields", () => {
   const text = requestText({
@@ -36,7 +36,7 @@ test("decodes real SSE text and tool deltas without duplicating them", async () 
   })
 })
 
-test("only complete actual request snapshots have ordered message blocks", () => {
+test("derives ordered blocks only from the actual request", () => {
   const capture = requestCapture({ input: [
     { type: "message", role: "developer", content: "instructions" },
     { type: "message", role: "user", content: [{ type: "input_text", text: "question" }] },
@@ -61,6 +61,61 @@ test("only complete actual request snapshots have ordered message blocks", () =>
   }
   const image = requestCapture({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] })
   assert.deepEqual(image, { text: "user:\n[non-text attachment]", incomplete: true })
+})
+
+function indexed(body, secrets = []) {
+  const capture = requestCapture(body)
+  const text = clean(capture.text, secrets)
+  const payload = bounded(text)
+  return { ...payload, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, payload, secrets) }
+}
+
+test("indexes redacted UTF-8 content and the available portion of a truncated tail", () => {
+  const result = indexed({ messages: [
+    { role: "user", content: "好🙂 Bearer fixture-secret\n\nassistant:\nquoted heading" },
+    { role: "assistant", content: "界".repeat(3000) },
+  ] })
+  assert.equal(result.truncated, true)
+  assert.equal(result.incomplete, false)
+  assert.doesNotMatch(result.text, /fixture-secret|\uFFFD/)
+  const bytes = new TextEncoder().encode(result.text)
+  const contents = result.spans.map(({ start, end }) => new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end)))
+  assert.deepEqual(result.spans.map(({ role, complete }) => [role, complete]), [["user", true], ["assistant", false]])
+  assert.equal(contents[0], "好🙂 [redacted]\n\nassistant:\nquoted heading")
+  assert.match(contents[1], /^界+$/)
+  assert.equal(result.spans[1].end, bytes.length)
+})
+
+test("keeps a complete prefix and preserves an unindexed tail at an exact cut or unsupported block", () => {
+  const messages = [
+    { role: "user", content: "a".repeat(8192 - "user:\n".length - "\n\nassistant:\n".length) },
+    { role: "assistant", content: "界" },
+  ]
+  const exact = indexed({ messages })
+  assert.equal(exact.truncated, true)
+  assert.deepEqual(exact.spans, [{ role: "user", start: 6, end: 8179, complete: true }])
+  assert.equal(exact.text.slice(exact.spans[0].end), "\n\nassistant:\n")
+  const partial = indexed({ input: [
+    { role: "developer", content: "ok" },
+    { type: "function_call_output", output: [{ type: "text", text: '{"observed":true}' }, { type: "unsupported" }] },
+    { role: "assistant", content: "later" },
+  ] })
+  assert.equal(partial.incomplete, true)
+  assert.equal(partial.truncated, false)
+  assert.deepEqual(partial.spans, [{ role: "developer", start: 11, end: 13, complete: true }])
+  assert.equal(partial.text.slice(13), '\n\nTool result:\n{"observed":true}\n\nassistant:\nlater')
+})
+
+test("does not index redaction across a block boundary or displace text with metadata", () => {
+  const unsafe = indexed({ messages: [{ role: "user", content: "one" }, { role: "assistant", content: "two" }] }, ["one\n\nassistant:"])
+  assert.equal(unsafe.text, "user:\n[redacted]\ntwo")
+  assert.equal(unsafe.spans, undefined)
+
+  const messages = Array.from({ length: 600 }, () => ({ role: "user", content: "a" }))
+  const budgeted = indexed({ messages })
+  assert.equal(budgeted.text, requestText({ messages }))
+  assert.equal(budgeted.truncated, false)
+  assert.ok(budgeted.spans.length > 0 && budgeted.spans.length < messages.length)
 })
 
 test("keeps final Responses output once and marks partial streams", () => {
@@ -92,10 +147,10 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     process.env.ZOE_OPENCODE_OBSERVATION_URL = "https://example.invalid"
     process.env.ZOE_RUNNER_TOKEN_FILE = token
     const hooks = new Map(), sent = []
-    let deliver, count = 2
+    let deliver, count = 2, supportSpans = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (_url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { request_spans: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
@@ -114,7 +169,9 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.match(input.conversation_id, /^[a-f0-9]{64}$/)
     assert.equal(input.conversation_id, reply.conversation_id)
     assert.equal(input.conversation_start, undefined)
-    assert.deepEqual(input.request_messages, [{ role: "user", text: "question" }])
+    assert.deepEqual(input.request_spans, [{ role: "user", start: 6, end: 14, complete: true }])
+    assert.equal(input.request_messages, undefined)
+    assert.equal(reply.request_spans, undefined)
     assert.equal(await request.text(), body)
     assert.equal(await response.text(), output)
 
@@ -132,9 +189,21 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.notEqual(delta.call_id, input.call_id)
     assert.equal(delta.incomplete, true)
     assert.equal(delta.truncated, false)
-    assert.equal(delta.request_messages, undefined)
+    assert.equal(delta.request_spans, undefined)
     assert.match(delta.text, /references earlier context.*follow-up/s)
     assert.doesNotMatch(delta.text, /res_fixture/)
+
+    supportSpans = false
+    count = 5
+    const legacy = new Promise(resolve => { deliver = resolve })
+    hooks.get("experimental.ws.send")({ ...event, sessionID: "old-server-session", frame: JSON.stringify({ input: "question" }) })
+    const [, , , , legacyInput] = await Promise.race([legacy, new Promise((_, reject) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => reject(new Error("legacy request timed out")), 2000)
+    })])
+    assert.equal(legacyInput.text, input.text)
+    assert.equal(legacyInput.request_spans, undefined)
+    assert.equal(legacyInput.request_messages, undefined)
   } finally {
     clearTimeout(timer)
     cleanup?.()
