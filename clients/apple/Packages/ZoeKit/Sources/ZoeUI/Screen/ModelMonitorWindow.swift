@@ -71,6 +71,15 @@ public enum ModelMonitorTab: Hashable, Sendable {
         await channel?.retry()
     }
 
+    public func clear() {
+        feed.clear()
+        unseenCounts = [:]
+        serverErrorSeen = false
+        scrollFollow.reset()
+        isAtBottom = true
+        publish()
+    }
+
     /// Switching tabs returns the new tab to the end, so its latest entries are visible.
     public func select(_ tab: ModelMonitorTab) {
         selectedTab = tab
@@ -205,6 +214,12 @@ public struct ModelMonitorView: View {
                 Text(uiFormat("%d older entries were removed from this view.", model.droppedCount))
                     .font(.caption).foregroundStyle(.secondary).padding(4)
             }
+            HStack {
+                Spacer()
+                Button(uiText("Clear")) { model.clear() }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
         }
     }
 

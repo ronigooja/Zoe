@@ -73,6 +73,7 @@
 "Back" = "Back";
 "History record, not interactive" = "History record, not interactive";
 "Clear all history?" = "Clear all history?";
+"Clear" = "Clear";
 "Clear All" = "Clear All";
 "Cancel" = "Cancel";
 "This removes every saved history entry for this instance." = "This removes every saved history entry for this instance.";
