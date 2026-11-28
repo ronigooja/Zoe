@@ -150,7 +150,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     let deliver, count = 2, supportSpans = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (_url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { request_spans: true } : {}) })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
@@ -203,7 +203,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     })])
     assert.equal(legacyInput.text, input.text)
     assert.equal(legacyInput.request_spans, undefined)
-    assert.equal(legacyInput.request_messages, undefined)
+    assert.deepEqual(legacyInput.request_messages, [{ role: "user", text: "question" }])
   } finally {
     clearTimeout(timer)
     cleanup?.()

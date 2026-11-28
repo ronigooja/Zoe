@@ -188,6 +188,15 @@ export function requestSpans(blocks, redacted, payload, secrets) {
   return spans.length ? spans : undefined
 }
 
+function legacyRequestMessages(blocks, text, secrets) {
+  const cleaned = blocks.map(block => ({ ...block, text: clean(block.text, secrets) }))
+  if (flattenBlocks(cleaned) !== text) return undefined
+  const messages = cleaned.map(({ role, text }) => ({ role, text }))
+  const bytes = encoder.encode(JSON.stringify({ text })).length +
+    encoder.encode(JSON.stringify({ request_messages: messages })).length - 1
+  return bytes <= textLimit ? messages : undefined
+}
+
 function finalText(body) {
   if (Array.isArray(body?.output)) return sections(body.output)
   if (Array.isArray(body?.choices) && body.choices.some(choice => choice?.message)) {
@@ -366,8 +375,8 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: signal(), redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, request_spans } = value
-        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: request_spans === true } : undefined
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans } = value
+        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: supports_request_spans === true } : undefined
       }).catch(() => undefined)
       leases.set(session, { expires: now + 750, pending })
       return pending
@@ -400,6 +409,9 @@ export default {
         const spans = requestSpans(blocks, redacted, payload, secrets)
         if (spans) body.request_spans = spans
         if (spans && encoder.encode(JSON.stringify(body)).length > ingressLimit) delete body.request_spans
+      } else if (metadata && type === "request" && blocks && !incomplete && !body.truncated) {
+        const messages = legacyRequestMessages(blocks, payload.text, secrets)
+        if (messages) body.request_messages = messages
       }
       queue.push({ session: call.session, body })
       void drain()

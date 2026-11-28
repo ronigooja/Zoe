@@ -34,7 +34,7 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 		t.Fatalf("GET: %d", w.Code)
 	}
 	var caps map[string]json.RawMessage
-	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" {
+	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" {
 		t.Fatal("GET did not advertise request spans separately")
 	}
 	var in openCodeObservation
