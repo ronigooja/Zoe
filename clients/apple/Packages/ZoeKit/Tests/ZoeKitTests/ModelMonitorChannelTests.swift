@@ -279,7 +279,13 @@ final class ModelMonitorChannelTests: XCTestCase {
         guard case let .entry(first) = try await next(&updates), case let .event(firstEvent) = first.kind else { return XCTFail("expected first event") }
         guard case let .entry(second) = try await next(&updates), case let .event(secondEvent) = second.kind else { return XCTFail("expected second event") }
         XCTAssertNil(firstEvent.appendedFromSpan)
-        XCTAssertEqual(secondEvent.appendedFromSpan, 1)
+        var feed = ModelMonitorFeed()
+        feed.append(first)
+        feed.append(second)
+        guard case let .event(rendered)? = feed.visibleEntries(component: "opencode_context").last?.kind else {
+            return XCTFail("expected rendered OpenCode event")
+        }
+        XCTAssertEqual(rendered.appendedFromSpan, 1)
         XCTAssertEqual(secondEvent.payloadText, "user:\nhi\n\nassistant:\nyo")
         await channel.stop()
     }
