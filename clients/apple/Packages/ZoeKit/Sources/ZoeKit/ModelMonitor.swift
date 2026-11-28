@@ -16,6 +16,70 @@ public struct ModelMonitorMessage: Equatable, Sendable {
     }
 }
 
+/// One request block inside `payload.text`: UTF-8 byte offsets over the block content only, `end` exclusive.
+/// Headings and separators are implied by the canonical labels and are verified, never stored.
+public struct ModelMonitorSpan: Equatable, Sendable {
+    public let role: String
+    public let start: Int
+    public let end: Int
+    /// False when the block continues past the captured text; its `end` is the capture cut.
+    public let complete: Bool
+
+    public init(role: String, start: Int, end: Int, complete: Bool) {
+        self.role = role
+        self.start = start
+        self.end = end
+        self.complete = complete
+    }
+
+    static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool", "function", "tool_call", "tool_result"]
+    static let maxCount = 512
+
+    /// Heading label as the source writes it.
+    static func label(_ role: String) -> String {
+        switch role {
+        case "tool_call": "Tool call"
+        case "tool_result": "Tool result"
+        default: role
+        }
+    }
+
+    /// Strict: any malformed span drops the whole set. Checks roles, ordering, UTF-8 boundaries, the exact heading before
+    /// each block (`label:\n` first, `\n\n` plus heading after an earlier block), and that only the last block may be incomplete,
+    /// ending at the capture cut. Text after the last span is not spanned; it is shown raw.
+    static func validated(_ spans: [ModelMonitorSpan]?, text: String?) -> [ModelMonitorSpan]? {
+        guard let spans, !spans.isEmpty, spans.count <= maxCount, let text else { return nil }
+        let bytes = Array(text.utf8)
+        var previousEnd: Int?
+        for (index, span) in spans.enumerated() {
+            guard roles.contains(span.role), span.start >= 0, span.start <= span.end, span.end <= bytes.count,
+                  isBoundary(span.start, bytes), isBoundary(span.end, bytes) else { return nil }
+            if !span.complete && (index != spans.count - 1 || span.end != bytes.count) { return nil }
+            let from = previousEnd ?? 0
+            let expected = Array((previousEnd == nil ? "" : "\n\n").utf8) + Array((label(span.role) + ":\n").utf8)
+            guard span.start - from == expected.count, Array(bytes[from..<span.start]) == expected else { return nil }
+            previousEnd = span.end
+        }
+        return spans
+    }
+
+    /// Compact identity of one block: role, completeness and a digest of its content. The text is not kept.
+    struct Print: Equatable, Sendable {
+        let role: String
+        let complete: Bool
+        let digest: Data
+    }
+
+    /// `bytes` is the UTF-8 of the payload text that `spans` were validated against.
+    func fingerprint(in bytes: [UInt8]) -> Print {
+        Print(role: role, complete: complete, digest: Data(SHA256.hash(data: Data(bytes[start..<end]))))
+    }
+
+    private static func isBoundary(_ index: Int, _ bytes: [UInt8]) -> Bool {
+        index == bytes.count || (bytes[index] & 0xC0) != 0x80
+    }
+}
+
 public enum ModelMonitorStatus: Equatable, Sendable {
     case idle, connecting, subscribing, live, reconnecting, ended, unauthorized
 }
@@ -43,10 +107,14 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let requestMessages: [ModelMonitorMessage]?
     /// Messages added since the previous complete snapshot in the same conversation. Set by `ModelMonitorBuffer` only for an exact ordered prefix.
     public internal(set) var appendedMessages: [ModelMonitorMessage]?
+    /// Block ranges of `payloadText`, validated on creation. Nil when absent or malformed; the payload still shows.
+    public let requestSpans: [ModelMonitorSpan]?
+    /// First span shown as new in this conversation. Set by `ModelMonitorBuffer` only; nil shows the whole payload.
+    public internal(set) var appendedFromSpan: Int? = nil
 
     public init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
                 conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-                requestMessages: [ModelMonitorMessage]? = nil) {
+                requestMessages: [ModelMonitorMessage]? = nil, requestSpans: [ModelMonitorSpan]? = nil) {
         self.component = component
         self.callID = callID
         self.time = time
@@ -57,6 +125,33 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.conversationStart = conversationStart
         self.incomplete = incomplete
         self.requestMessages = requestMessages
+        self.requestSpans = kind == .request ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload)) : nil
+    }
+
+    /// The `text` field of an OpenCode-style payload, if present.
+    public var payloadText: String? { Self.text(of: payload) }
+
+    static func text(of payload: JSONValue?) -> String? {
+        guard case let .object(object)? = payload, case let .string(text)? = object["text"] else { return nil }
+        return text
+    }
+
+    /// Readable full view. Span-backed requests render block by block; other payloads use the generic renderer. Copy still uses `formattedPayload`.
+    public func readableText(embeddedJSON: Bool) -> String {
+        if let spans = requestSpans, let text = payloadText {
+            return ModelMonitorPayloadText.renderSpans(text, spans, from: 0, embeddedJSON: embeddedJSON)
+        }
+        guard let payload else { return "" }
+        return ModelMonitorPayloadText.render(payload, embeddedJSON: embeddedJSON)
+    }
+
+    /// Readable text of the part new in this conversation, or nil when the whole payload is the view.
+    /// An empty string means the capture adds nothing new; a span-backed event then has no text, not a truncated one.
+    public func appendedText(embeddedJSON: Bool) -> String? {
+        if let from = appendedFromSpan, let spans = requestSpans, let text = payloadText {
+            return ModelMonitorPayloadText.renderSpans(text, spans, from: from, embeddedJSON: embeddedJSON)
+        }
+        return appendedMessages.map { ModelMonitorPayloadText.messagesText($0, embeddedJSON: embeddedJSON) }
     }
 
     /// Complete pretty-printed payload. Display code decides what to preview; this value is never clipped.
@@ -105,9 +200,14 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         let id: String
     }
 
+    private enum Snapshot: Equatable, Sendable {
+        case messages([ModelMonitorMessage])
+        case spans([ModelMonitorSpan.Print])
+    }
+
     private struct ConversationBaseline: Equatable, Sendable {
         let entryID: Int
-        let messages: [ModelMonitorMessage]
+        let snapshot: Snapshot
     }
 
     public init(capacity: Int = ModelMonitorBuffer.defaultCapacity) {
@@ -143,22 +243,41 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         guard let conversation = event.conversationID, !conversation.isEmpty else { return entry }
         // The component is part of the group, so the same ID in another component is never joined.
         let key = ConversationKey(component: event.component, id: conversation)
-        if event.incomplete || event.truncated || event.kind == .error {
+        // Replies and tool activity, even truncated ones, never change the request input baseline. Errors and unobserved requests end it.
+        if event.kind == .error || (event.kind == .request && event.incomplete) {
             baselines[key] = nil
             return entry
         }
-        // Replies and tool activity do not change the request input baseline, so interleaved activity keeps the group.
         guard event.kind == .request else { return entry }
-        guard let snapshot = event.requestMessages else {
+        if let spans = event.requestSpans, let text = event.payloadText {
+            return annotateSpans(entry, event, spans: spans, text: text, key: key)
+        }
+        guard !event.truncated, let snapshot = event.requestMessages else {
             baselines[key] = nil
             return entry
         }
         var annotated = event
-        if !event.conversationStart, let base = baselines[key], snapshot.count >= base.messages.count,
-           Array(snapshot.prefix(base.messages.count)) == base.messages {
-            annotated.appendedMessages = Array(snapshot.dropFirst(base.messages.count))
+        if !event.conversationStart, case let .messages(base)? = baselines[key]?.snapshot, snapshot.count >= base.count,
+           Array(snapshot.prefix(base.count)) == base {
+            annotated.appendedMessages = Array(snapshot.dropFirst(base.count))
         }
-        baselines[key] = ConversationBaseline(entryID: entry.id, messages: snapshot)
+        baselines[key] = ConversationBaseline(entryID: entry.id, snapshot: .messages(snapshot))
+        return ModelMonitorEntry(id: entry.id, kind: .event(annotated))
+    }
+
+    /// Suppresses the exact leading complete blocks shared with the baseline. Everything from the first difference on is shown,
+    /// including unverified partial tails. A shorter snapshot or a conversation start shares nothing.
+    private mutating func annotateSpans(_ entry: ModelMonitorEntry, _ event: ModelMonitorEvent, spans: [ModelMonitorSpan], text: String,
+                                        key: ConversationKey) -> ModelMonitorEntry {
+        let bytes = Array(text.utf8)
+        let prints = spans.map { $0.fingerprint(in: bytes) }
+        var annotated = event
+        if !event.conversationStart, case let .spans(prior)? = baselines[key]?.snapshot, prints.count >= prior.count {
+            var shared = 0
+            while shared < prior.count, prior[shared].complete, prints[shared] == prior[shared] { shared += 1 }
+            if shared > 0 { annotated.appendedFromSpan = shared }
+        }
+        baselines[key] = ConversationBaseline(entryID: entry.id, snapshot: .spans(prints))
         return ModelMonitorEntry(id: entry.id, kind: .event(annotated))
     }
 
@@ -367,6 +486,48 @@ public enum ModelMonitorPayloadText {
     /// Display text for one message. Without `embeddedJSON` the text is returned exactly as written.
     public static func renderText(_ text: String, embeddedJSON: Bool) -> String {
         embeddedJSON ? Embedded.expand(text) : text
+    }
+
+    /// Display text for span-backed request text from block `from` on. Complete blocks render with their heading and may show
+    /// embedded JSON; an incomplete block and the unspanned tail stay raw, so partial JSON is never interpreted.
+    /// The tail follows the last span after exactly one `\n\n` separator; its heading is not reconstructed.
+    public static func renderSpans(_ text: String, _ spans: [ModelMonitorSpan], from: Int, embeddedJSON: Bool) -> String {
+        let bytes = Array(text.utf8)
+        var parts: [String] = []
+        for span in spans[min(from, spans.count)...] {
+            let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
+            parts.append("\(ModelMonitorSpan.label(span.role)):\n\(renderBlock(span.role, content, complete: span.complete, embeddedJSON: embeddedJSON))")
+        }
+        if let last = spans.last {
+            var tail = bytes[last.end...]
+            if tail.starts(with: [0x0A, 0x0A]) { tail = tail.dropFirst(2) } else if tail.elementsEqual([0x0A]) { tail = tail.dropFirst() }
+            if !tail.isEmpty { parts.append(String(decoding: tail, as: UTF8.self)) }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Complete tool blocks decode only as a whole: the block's own JSON, never a fragment inside its text. Incomplete or non-JSON
+    /// tool text stays raw. Other complete blocks use the embedded-JSON renderer; incomplete blocks are never interpreted.
+    static func renderBlock(_ role: String, _ content: String, complete: Bool, embeddedJSON: Bool) -> String {
+        guard embeddedJSON, complete else { return content }
+        switch role {
+        case "tool_result":
+            guard let value = decodedNested(content) else { return content }
+            return lines(value, depth: 0, embeddedJSON: false).joined(separator: "\n")
+        case "tool_call":
+            // Shape from `toolText`: the first line is the tool name, the remainder is its arguments.
+            guard let newline = content.firstIndex(of: "\n") else { return content }
+            let name = content[..<newline]
+            guard let value = decodedNested(String(content[content.index(after: newline)...])) else { return content }
+            return ([String(name)] + lines(value, depth: 0, embeddedJSON: false)).joined(separator: "\n")
+        default:
+            return renderText(content, embeddedJSON: true)
+        }
+    }
+
+    /// Readable "role: text" lines for appended messages. Display only; copy still uses the complete payload.
+    public static func messagesText(_ messages: [ModelMonitorMessage], embeddedJSON: Bool) -> String {
+        messages.map { "\($0.role):\n  \(renderText($0.text, embeddedJSON: embeddedJSON).replacingOccurrences(of: "\n", with: "\n  "))" }.joined(separator: "\n")
     }
 
     /// Decodes a string that holds encoded JSON containers, within the depth limit. Returns the value and the depth reached.
@@ -787,6 +948,7 @@ fileprivate struct WireEvent: Decodable {
     let conversationStart: Bool?
     let incomplete: Bool?
     let requestMessages: LossyMessages?
+    let requestSpans: LossySpans?
 
     enum CodingKeys: String, CodingKey {
         case component, time, type, payload, truncated, incomplete
@@ -794,12 +956,29 @@ fileprivate struct WireEvent: Decodable {
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
         case requestMessages = "request_messages"
+        case requestSpans = "request_spans"
     }
 }
 
 fileprivate struct WireMessage: Decodable {
     let role: String
     let text: String
+}
+
+fileprivate struct WireSpan: Decodable {
+    let role: String
+    let start: Int
+    let end: Int
+    let complete: Bool
+}
+
+/// All-or-nothing: one malformed span drops the whole set, and the event still shows its payload.
+fileprivate struct LossySpans: Decodable {
+    let values: [WireSpan]?
+
+    init(from decoder: Decoder) throws {
+        values = try? decoder.singleValueContainer().decode([WireSpan].self)
+    }
 }
 
 /// A malformed snapshot is dropped, not the event: without a certain snapshot no delta is derived, and the payload still shows.
@@ -832,16 +1011,12 @@ fileprivate struct OutboundFrame: Encodable {
 fileprivate extension ModelMonitorEvent {
     init?(wire: WireEvent) {
         guard let kind = ModelMonitorEventKind(rawValue: wire.type) else { return nil }
-        self.component = wire.component
-        self.callID = wire.callID
-        self.time = Self.parseTime(wire.time)
-        self.kind = kind
-        self.payload = wire.payload
-        self.truncated = wire.truncated ?? false
-        self.conversationID = wire.conversationID
-        self.conversationStart = kind == .request && wire.conversationStart == true
-        self.incomplete = wire.incomplete ?? false
-        self.requestMessages = wire.requestMessages?.values?.map { ModelMonitorMessage(role: $0.role, text: $0.text) }
+        // Same validation path as every other construction: spans are checked against the payload text here.
+        self.init(component: wire.component, callID: wire.callID, time: Self.parseTime(wire.time), kind: kind, payload: wire.payload,
+                  truncated: wire.truncated ?? false, conversationID: wire.conversationID,
+                  conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
+                  requestMessages: wire.requestMessages?.values?.map { ModelMonitorMessage(role: $0.role, text: $0.text) },
+                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) })
     }
 
     static func parseTime(_ text: String) -> Date? {

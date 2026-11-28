@@ -538,14 +538,16 @@ private struct ModelMonitorEventRow: View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
         if let payload = event.payload, let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
-            let whole = ModelMonitorPayloadText.render(payload, embeddedJSON: embedded)
-            // Exact appended messages are the default view of a request; expansion shows the original payload.
-            let delta = event.appendedMessages.map { Self.messagesText($0, embeddedJSON: embedded) }
+            let whole = event.readableText(embeddedJSON: embedded)
+            // Exact known-prefix blocks are hidden by default; expansion shows the whole observed payload.
+            let delta = event.appendedText(embeddedJSON: embedded)
             let collapsed = delta ?? whole
             let preview = ModelMonitorPreview(collapsed)
             let hasFullView = preview.isCut || delta != nil
-            if delta != nil && !expanded {
-                Label(event.appendedMessages?.isEmpty == true ? uiText("No new request messages") : uiText("New messages in this conversation"), systemImage: "plus.bubble")
+            if let delta, !expanded {
+                // Empty remainder: the repeated context was all there was to show, so do not imply the request had no new content.
+                let empty = delta.isEmpty
+                Label(empty ? uiText("No new request messages captured") : uiText("New messages in this conversation"), systemImage: "plus.bubble")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Text(expanded ? whole : (preview.isCut ? preview.text : collapsed))
@@ -562,11 +564,6 @@ private struct ModelMonitorEventRow: View {
             .buttonStyle(.link)
             .font(.caption)
         }
-    }
-
-    /// Readable "role: text" lines for appended messages. Display only; the copy action still uses the full payload.
-    private static func messagesText(_ messages: [ModelMonitorMessage], embeddedJSON: Bool) -> String {
-        messages.map { "\($0.role):\n  \(ModelMonitorPayloadText.renderText($0.text, embeddedJSON: embeddedJSON).replacingOccurrences(of: "\n", with: "\n  "))" }.joined(separator: "\n")
     }
 
     /// "Copied" shows only when the pasteboard accepted the write, and reverts after a short delay.
