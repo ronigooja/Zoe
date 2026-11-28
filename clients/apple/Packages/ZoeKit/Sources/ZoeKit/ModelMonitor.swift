@@ -10,10 +10,6 @@ public struct ModelMonitorMessage: Equatable, Sendable {
         self.role = role
         self.text = text
     }
-
-    public static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.role.utf8.elementsEqual(rhs.role.utf8) && lhs.text.utf8.elementsEqual(rhs.text.utf8)
-    }
 }
 
 /// One request block inside `payload.text`: UTF-8 byte offsets over the block content only, `end` exclusive.
@@ -67,20 +63,24 @@ public struct ModelMonitorSpan: Equatable, Sendable {
         return spans
     }
 
-    /// Compact identity of one block: role, completeness and a digest of its content. The text is not kept.
-    struct Print: Equatable, Sendable {
-        let role: String
-        let complete: Bool
-        let digest: Data
-    }
-
-    /// `bytes` is the UTF-8 of the payload text that `spans` were validated against.
-    func fingerprint(in bytes: [UInt8]) -> Print {
-        Print(role: role, complete: complete, digest: Data(SHA256.hash(data: Data(bytes[start..<end]))))
-    }
-
     private static func isBoundary(_ index: Int, _ bytes: [UInt8]) -> Bool {
         index == bytes.count || (bytes[index] & 0xC0) != 0x80
+    }
+}
+
+public struct ModelMonitorRequestDelta: Equatable, Sendable {
+    public enum Kind: String, Equatable, Sendable {
+        case spans, messages
+    }
+
+    public let baseSequence: Int64
+    public let skip: Int
+    public let kind: Kind
+
+    public init(baseSequence: Int64, skip: Int, kind: Kind) {
+        self.baseSequence = baseSequence
+        self.skip = skip
+        self.kind = kind
     }
 }
 
@@ -109,16 +109,18 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let incomplete: Bool
     /// Request input as the source certified it. Used only to derive `appendedMessages`; the payload stays the displayed original.
     public let requestMessages: [ModelMonitorMessage]?
-    /// Messages added since the previous complete snapshot in the same conversation. Set by `ModelMonitorBuffer` only for an exact ordered prefix.
     public internal(set) var appendedMessages: [ModelMonitorMessage]?
     /// Block ranges of `payloadText`, validated on creation. Nil when absent or malformed; the payload still shows.
     public let requestSpans: [ModelMonitorSpan]?
     /// First span shown as new in this conversation. Set by `ModelMonitorBuffer` only; nil shows the whole payload.
     public internal(set) var appendedFromSpan: Int? = nil
+    public let sequence: Int64?
+    public let requestDelta: ModelMonitorRequestDelta?
 
     public init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
                 conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-                requestMessages: [ModelMonitorMessage]? = nil, requestSpans: [ModelMonitorSpan]? = nil) {
+                requestMessages: [ModelMonitorMessage]? = nil, requestSpans: [ModelMonitorSpan]? = nil,
+                sequence: Int64? = nil, requestDelta: ModelMonitorRequestDelta? = nil) {
         self.component = component
         self.callID = callID
         self.time = time
@@ -131,6 +133,8 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.requestMessages = requestMessages
         self.requestSpans = component == "opencode_context" && kind == .request
             ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload), truncated: truncated) : nil
+        self.sequence = sequence
+        self.requestDelta = requestDelta
     }
 
     /// The `text` field of an OpenCode-style payload, if present.
@@ -197,7 +201,6 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
     public private(set) var entries: [ModelMonitorEntry] = []
     /// Number of oldest entries removed to keep the buffer within `capacity`.
     public private(set) var droppedCount = 0
-    /// Latest complete request snapshot per conversation group. Kept only while the entry that carried it is retained.
     private var baselines: [ConversationKey: ConversationBaseline] = [:]
 
     private struct ConversationKey: Hashable, Sendable {
@@ -205,14 +208,11 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         let id: String
     }
 
-    private enum Snapshot: Equatable, Sendable {
-        case messages([ModelMonitorMessage])
-        case spans([ModelMonitorSpan.Print])
-    }
-
     private struct ConversationBaseline: Equatable, Sendable {
         let entryID: Int
-        let snapshot: Snapshot
+        let sequence: Int64
+        let kind: ModelMonitorRequestDelta.Kind
+        let count: Int
     }
 
     public init(capacity: Int = ModelMonitorBuffer.defaultCapacity) {
@@ -238,52 +238,53 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         baselines.removeAll()
     }
 
-    /// Derives `appendedMessages` from the group's baseline. Only an exact ordered prefix of a complete snapshot qualifies; otherwise nothing is shown as delta.
     private mutating func annotate(_ entry: ModelMonitorEntry) -> ModelMonitorEntry {
         guard case let .event(event) = entry.kind else {
-            // A gap may hide events in any conversation, so no history survives it.
             baselines.removeAll()
             return entry
         }
         guard let conversation = event.conversationID, !conversation.isEmpty else { return entry }
-        // The component is part of the group, so the same ID in another component is never joined.
         let key = ConversationKey(component: event.component, id: conversation)
-        // Replies and tool activity, even truncated ones, never change the request input baseline. Errors and unobserved requests end it.
         if event.kind == .error {
             baselines[key] = nil
             return entry
         }
         guard event.kind == .request else { return entry }
-        if let spans = event.requestSpans, let text = event.payloadText {
-            return annotateSpans(entry, event, spans: spans, text: text, key: key)
-        }
-        guard !event.truncated, !event.incomplete, let snapshot = event.requestMessages else {
-            baselines[key] = nil
-            return entry
-        }
         var annotated = event
-        if !event.conversationStart, case let .messages(base)? = baselines[key]?.snapshot, snapshot.count >= base.count,
-           Array(snapshot.prefix(base.count)) == base {
-            annotated.appendedMessages = Array(snapshot.dropFirst(base.count))
+        if let delta = event.requestDelta, !event.conversationStart, let base = baselines[key] {
+            annotated = Self.applying(delta, base: base, to: event)
         }
-        baselines[key] = ConversationBaseline(entryID: entry.id, snapshot: .messages(snapshot))
+        baselines[key] = Self.baseline(for: event, entryID: entry.id)
         return ModelMonitorEntry(id: entry.id, kind: .event(annotated))
     }
 
-    /// Suppresses the exact leading complete blocks shared with the baseline. Everything from the first difference on is shown,
-    /// including unverified partial tails. A conversation start shares nothing.
-    private mutating func annotateSpans(_ entry: ModelMonitorEntry, _ event: ModelMonitorEvent, spans: [ModelMonitorSpan], text: String,
-                                        key: ConversationKey) -> ModelMonitorEntry {
-        let bytes = Array(text.utf8)
-        let prints = spans.map { $0.fingerprint(in: bytes) }
+    private static func applying(_ delta: ModelMonitorRequestDelta, base: ConversationBaseline, to event: ModelMonitorEvent) -> ModelMonitorEvent {
+        guard base.sequence == delta.baseSequence, base.kind == delta.kind, delta.skip > 0, delta.skip <= base.count else { return event }
         var annotated = event
-        if !event.conversationStart, case let .spans(prior)? = baselines[key]?.snapshot {
-            var shared = 0
-            while shared < min(prior.count, prints.count), prior[shared].complete, prints[shared] == prior[shared] { shared += 1 }
-            if shared > 0 { annotated.appendedFromSpan = shared }
+        switch delta.kind {
+        case .spans:
+            guard let spans = event.requestSpans, delta.skip <= leadingCompleteCount(spans) else { return event }
+            annotated.appendedFromSpan = delta.skip
+        case .messages:
+            guard !event.truncated, !event.incomplete, let messages = event.requestMessages,
+                  delta.skip == base.count, delta.skip <= messages.count else { return event }
+            annotated.appendedMessages = Array(messages.dropFirst(delta.skip))
         }
-        baselines[key] = ConversationBaseline(entryID: entry.id, snapshot: .spans(prints))
-        return ModelMonitorEntry(id: entry.id, kind: .event(annotated))
+        return annotated
+    }
+
+    private static func baseline(for event: ModelMonitorEvent, entryID: Int) -> ConversationBaseline? {
+        guard let sequence = event.sequence else { return nil }
+        if let spans = event.requestSpans, !spans.isEmpty {
+            let count = leadingCompleteCount(spans)
+            return count > 0 ? ConversationBaseline(entryID: entryID, sequence: sequence, kind: .spans, count: count) : nil
+        }
+        guard !event.truncated, !event.incomplete, let messages = event.requestMessages, !messages.isEmpty else { return nil }
+        return ConversationBaseline(entryID: entryID, sequence: sequence, kind: .messages, count: messages.count)
+    }
+
+    private static func leadingCompleteCount(_ spans: [ModelMonitorSpan]) -> Int {
+        spans.prefix(while: { $0.complete }).count
     }
 
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
@@ -777,6 +778,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private var linkOpen = false
     private var subscriptionID: String?
     private var lastSequence: Int64 = 0
+    private var acceptsRequestDeltas = false
     private var nextEntryID = 0
     private(set) var status: ModelMonitorStatus = .idle
     private var lifecycle: Task<Void, Never>?
@@ -911,6 +913,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
               let id = subscriptionID, frame.subscriptionID == id else { return }
         switch frame.type {
         case "subscribed":
+            acceptsRequestDeltas = frame.serverRequestDelta == true
             setStatus(.live)
         case "event":
             guard let sequence = frame.sequence, sequence > lastSequence else { return }
@@ -919,7 +922,9 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
                 emit(.gap)
             }
             lastSequence = sequence
-            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire) { emit(.event(event)) }
+            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire, sequence: sequence, acceptsRequestDelta: acceptsRequestDeltas) {
+                emit(.event(event))
+            }
             setStatus(.live)
         case "gap":
             diagnose(.serverGap, subscriptionID: id, actual: frame.sequence)
@@ -961,6 +966,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private func clearSubscription() {
         subscriptionID = nil
         lastSequence = 0
+        acceptsRequestDeltas = false
     }
 
     /// Metadata only: reason, correlation hash of the subscription ID, and sequence numbers. Never payload or message text.
@@ -994,9 +1000,10 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     }
 
     private func frame(_ type: String, _ id: String) throws -> Data {
-        // Only subscribe carries the capability flag; unsubscribe stays the bare frame.
-        let includesOpenCode = type == "subscribe" ? true : nil
-        return try JSONEncoder().encode(OutboundFrame(channel: Self.channel, type: type, subscriptionID: id, includeOpenCodeContext: includesOpenCode))
+        let subscribes = type == "subscribe"
+        return try JSONEncoder().encode(OutboundFrame(channel: Self.channel, type: type, subscriptionID: id,
+                                                      includeOpenCodeContext: subscribes ? true : nil,
+                                                      serverRequestDelta: subscribes ? true : nil))
     }
 }
 
@@ -1007,10 +1014,12 @@ fileprivate struct WireFrame: Decodable {
     let sequence: Int64?
     let event: WireEvent?
     let error: WireError?
+    let serverRequestDelta: Bool?
 
     enum CodingKeys: String, CodingKey {
         case channel, type, sequence, event, error
         case subscriptionID = "subscription_id"
+        case serverRequestDelta = "server_request_delta"
     }
 }
 
@@ -1027,6 +1036,7 @@ fileprivate struct WireEvent: Decodable {
     let incomplete: Bool?
     let requestMessages: LossyMessages?
     let requestSpans: LossySpans?
+    let requestDelta: WireRequestDelta?
 
     enum CodingKeys: String, CodingKey {
         case component, time, type, payload, truncated, incomplete
@@ -1035,6 +1045,18 @@ fileprivate struct WireEvent: Decodable {
         case conversationStart = "conversation_start"
         case requestMessages = "request_messages"
         case requestSpans = "request_spans"
+        case requestDelta = "request_delta"
+    }
+}
+
+fileprivate struct WireRequestDelta: Decodable {
+    let baseSequence: Int64
+    let skip: Int
+    let kind: String
+
+    enum CodingKeys: String, CodingKey {
+        case baseSequence = "base_sequence"
+        case skip, kind
     }
 }
 
@@ -1078,23 +1100,30 @@ fileprivate struct OutboundFrame: Encodable {
     let subscriptionID: String
     /// Set only on subscribe. Servers that predate OpenCode context omit it, and old clients never request it.
     let includeOpenCodeContext: Bool?
+    let serverRequestDelta: Bool?
 
     enum CodingKeys: String, CodingKey {
         case channel, type
         case subscriptionID = "subscription_id"
         case includeOpenCodeContext = "include_opencode_context"
+        case serverRequestDelta = "server_request_delta"
     }
 }
 
 fileprivate extension ModelMonitorEvent {
-    init?(wire: WireEvent) {
+    init?(wire: WireEvent, sequence: Int64, acceptsRequestDelta: Bool) {
         guard let kind = ModelMonitorEventKind(rawValue: wire.type) else { return nil }
+        let delta = wire.requestDelta.flatMap { value -> ModelMonitorRequestDelta? in
+            guard acceptsRequestDelta, kind == .request, let deltaKind = ModelMonitorRequestDelta.Kind(rawValue: value.kind) else { return nil }
+            return ModelMonitorRequestDelta(baseSequence: value.baseSequence, skip: value.skip, kind: deltaKind)
+        }
         // Same validation path as every other construction: spans are checked against the payload text here.
         self.init(component: wire.component, callID: wire.callID, time: Self.parseTime(wire.time), kind: kind, payload: wire.payload,
                   truncated: wire.truncated ?? false, conversationID: wire.conversationID,
                   conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
                   requestMessages: wire.requestMessages?.values?.map { ModelMonitorMessage(role: $0.role, text: $0.text) },
-                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) })
+                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) },
+                  sequence: sequence, requestDelta: delta)
     }
 
     static func parseTime(_ text: String) -> Date? {

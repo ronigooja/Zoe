@@ -263,6 +263,45 @@ final class ModelMonitorChannelTests: XCTestCase {
         XCTAssertEqual(buffer.droppedCount, 0)
     }
 
+    func testRequestDeltaIsConsumedOnlyAfterServerAckAndFullPayloadRemains() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        _ = await updates.next()
+        try await awaitFixture(socket, .sent(1))
+        let id = try subscriptionID(in: await socket.sent[0], type: "subscribe")
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)","server_request_delta":true}"#.utf8))
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":1,"event":{"component":"opencode_context","call_id":"a","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"user:\nhi"},"truncated":false,"conversation_id":"c","request_spans":[{"role":"user","start":6,"end":8,"complete":true}]}}"#.utf8))
+        await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":2,"event":{"component":"opencode_context","call_id":"b","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"user:\nhi\n\nassistant:\nyo"},"truncated":false,"conversation_id":"c","request_spans":[{"role":"user","start":6,"end":8,"complete":true},{"role":"assistant","start":21,"end":23,"complete":true}],"request_delta":{"base_sequence":1,"skip":1,"kind":"spans"}}}"#.utf8))
+        guard case let .entry(first) = try await next(&updates), case let .event(firstEvent) = first.kind else { return XCTFail("expected first event") }
+        guard case let .entry(second) = try await next(&updates), case let .event(secondEvent) = second.kind else { return XCTFail("expected second event") }
+        XCTAssertNil(firstEvent.appendedFromSpan)
+        XCTAssertEqual(secondEvent.appendedFromSpan, 1)
+        XCTAssertEqual(secondEvent.payloadText, "user:\nhi\n\nassistant:\nyo")
+        await channel.stop()
+    }
+
+    func testRequestDeltaFromServerWithoutAckIsIgnored() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        _ = await updates.next()
+        try await awaitFixture(socket, .sent(1))
+        let id = try subscriptionID(in: await socket.sent[0], type: "subscribe")
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)"}"#.utf8))
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":1,"event":{"component":"opencode_context","call_id":"a","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"user:\nhi"},"truncated":false,"conversation_id":"c","request_spans":[{"role":"user","start":6,"end":8,"complete":true}],"request_delta":{"base_sequence":0,"skip":1,"kind":"spans"}}}"#.utf8))
+        guard case let .entry(first) = try await next(&updates), case let .event(firstEvent) = first.kind else { return XCTFail("expected first event") }
+        XCTAssertNil(firstEvent.requestDelta)
+        XCTAssertNil(firstEvent.appendedFromSpan)
+        await channel.stop()
+    }
+
     /// Exact wire shape: subscribe requests OpenCode context; unsubscribe stays the bare frame old servers already accept.
     func testSubscribeAndUnsubscribeWireFramesAreExact() async throws {
         let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
@@ -277,6 +316,7 @@ final class ModelMonitorChannelTests: XCTestCase {
             "type": .string("subscribe"),
             "subscription_id": .string(id),
             "include_opencode_context": .bool(true),
+            "server_request_delta": .bool(true),
         ]))
         await channel.stop()
         try await awaitFixture(socket, .closed)

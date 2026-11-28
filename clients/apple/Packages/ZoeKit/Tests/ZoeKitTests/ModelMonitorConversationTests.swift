@@ -4,10 +4,12 @@ import XCTest
 
 final class ModelMonitorConversationTests: XCTestCase {
     private func request(_ id: Int, component: String = "worker", conversation: String? = "conv-1", start: Bool = false,
-                         incomplete: Bool = false, truncated: Bool = false, messages: [ModelMonitorMessage]?, callID: String? = nil) -> ModelMonitorEntry {
+                         incomplete: Bool = false, truncated: Bool = false, messages: [ModelMonitorMessage]?, callID: String? = nil,
+                         sequence: Int64? = nil, delta: ModelMonitorRequestDelta? = nil) -> ModelMonitorEntry {
         ModelMonitorEntry(id: id, kind: .event(ModelMonitorEvent(
             component: component, callID: callID ?? "call-\(id)", time: nil, kind: .request, payload: .string("p\(id)"), truncated: truncated,
-            conversationID: conversation, conversationStart: start, incomplete: incomplete, requestMessages: messages)))
+            conversationID: conversation, conversationStart: start, incomplete: incomplete, requestMessages: messages,
+            sequence: sequence ?? Int64(id), requestDelta: delta)))
     }
 
     private func msg(_ role: String, _ text: String) -> ModelMonitorMessage {
@@ -22,32 +24,90 @@ final class ModelMonitorConversationTests: XCTestCase {
         return nil
     }
 
-    func testExactOrderedPrefixYieldsOnlyAppendedMessages() {
+    func testServerMessageDeltaShowsOnlyAfterTheMarkedPrefix() {
         var buffer = ModelMonitorBuffer(capacity: 10)
         buffer.append(request(1, messages: [msg("system", "s"), msg("user", "a")]))
-        buffer.append(request(2, messages: [msg("system", "s"), msg("user", "a"), msg("assistant", "b"), msg("user", "c")]))
-        XCTAssertNil(appended(buffer, id: 1))
+        buffer.append(request(2, messages: [msg("system", "s"), msg("user", "a"), msg("assistant", "b"), msg("user", "c")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 2, kind: .messages)))
         XCTAssertEqual(appended(buffer, id: 2), [msg("assistant", "b"), msg("user", "c")])
     }
 
-    func testChangedOrReorderedHistoryIsNotShownAsDelta() {
+    func testMarkerWithoutRetainedBaselineIsIgnored() {
         var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, messages: [msg("user", "a"), msg("user", "b")]))
-        buffer.append(request(2, messages: [msg("user", "b"), msg("user", "a"), msg("user", "c")]))
+        buffer.append(request(2, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
         XCTAssertNil(appended(buffer, id: 2))
     }
 
-    func testShorterSnapshotIsNotShownAsDelta() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, messages: [msg("user", "a"), msg("user", "b")]))
-        buffer.append(request(2, messages: [msg("user", "a")]))
-        XCTAssertNil(appended(buffer, id: 2))
-    }
-
-    func testConversationStartIsNeverDeltaEvenWithPrefix() {
+    func testMarkerNamingAnotherSequenceIsIgnored() {
         var buffer = ModelMonitorBuffer(capacity: 10)
         buffer.append(request(1, messages: [msg("user", "a")]))
-        buffer.append(request(2, start: true, messages: [msg("user", "a"), msg("user", "b")]))
+        buffer.append(request(2, messages: [msg("user", "a")]))
+        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 3))
+    }
+
+    func testMarkerNeverAppliesToConversationStart() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, messages: [msg("user", "a")]))
+        buffer.append(request(2, start: true, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 2))
+    }
+
+    func testMarkerDoesNotApplyAcrossGapOrComponent() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, messages: [msg("user", "a")]))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 3))
+    }
+
+    func testMarkerDoesNotCrossComponentsOrConversations() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, component: "worker", messages: [msg("user", "a")]))
+        buffer.append(request(2, component: "steward", messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        buffer.append(request(3, component: "worker", conversation: "conv-2", messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 2))
+        XCTAssertNil(appended(buffer, id: 3))
+    }
+
+    func testInterleavedReplyDoesNotBreakServerBaseline() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, messages: [msg("user", "a")]))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .event(ModelMonitorEvent(component: "worker", callID: "c", time: nil, kind: .response,
+                                                                              payload: nil, truncated: false, conversationID: "conv-1"))))
+        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertEqual(appended(buffer, id: 3), [msg("user", "b")])
+    }
+
+    func testTrimmedBaselineIsNotUsed() {
+        var buffer = ModelMonitorBuffer(capacity: 2)
+        buffer.append(request(1, messages: [msg("user", "a")]))
+        buffer.append(request(2, conversation: "other", messages: [msg("user", "unrelated")]))
+        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 3))
+    }
+
+    func testUnusableSnapshotIsNotBaseline() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, truncated: true, messages: [msg("user", "a")]))
+        buffer.append(request(2, messages: [msg("user", "a"), msg("user", "é")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
+        XCTAssertNil(appended(buffer, id: 2))
+    }
+
+    func testMarkerWithSkipBeyondBaselineIsIgnored() {
+        var buffer = ModelMonitorBuffer(capacity: 10)
+        buffer.append(request(1, messages: [msg("user", "a")]))
+        buffer.append(request(2, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 2, kind: .messages)))
         XCTAssertNil(appended(buffer, id: 2))
     }
 
@@ -59,65 +119,16 @@ final class ModelMonitorConversationTests: XCTestCase {
         var buffer = ModelMonitorBuffer(capacity: 10)
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(event)))
         buffer.append(request(2, conversation: nil, messages: [msg("user", "a")]))
-        buffer.append(request(3, conversation: nil, messages: [msg("user", "a"), msg("user", "b")]))
-        XCTAssertNil(appended(buffer, id: 3))
-    }
-
-    func testGapBreaksHistoryEvenWhenSnapshotsMatch() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, messages: [msg("user", "a")]))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
-        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")]))
-        XCTAssertNil(appended(buffer, id: 3))
-    }
-
-    func testIncompleteSnapshotBreaksHistoryAndIsNotBaseline() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, messages: [msg("user", "a")]))
-        buffer.append(request(2, incomplete: true, messages: [msg("user", "a"), msg("user", "b")]))
-        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b"), msg("user", "c")]))
-        XCTAssertNil(appended(buffer, id: 3))
-    }
-
-    func testGroupIsolatedByComponentAndConversation() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, component: "worker", messages: [msg("user", "a")]))
-        buffer.append(request(2, component: "steward", messages: [msg("user", "a"), msg("user", "b")]))
-        buffer.append(request(3, component: "worker", conversation: "conv-2", messages: [msg("user", "a"), msg("user", "b")]))
-        XCTAssertNil(appended(buffer, id: 2))
-        XCTAssertNil(appended(buffer, id: 3))
-    }
-
-    func testInterleavedReplyDoesNotBreakRequestGroup() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, messages: [msg("user", "a")]))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .event(ModelMonitorEvent(component: "worker", callID: "c", time: nil, kind: .response,
-                                                                              payload: nil, truncated: false, conversationID: "conv-1"))))
-        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")]))
-        XCTAssertEqual(appended(buffer, id: 3), [msg("user", "b")])
-    }
-
-    func testTrimmedBaselineIsNotUsed() {
-        var buffer = ModelMonitorBuffer(capacity: 2)
-        buffer.append(request(1, messages: [msg("user", "a")]))
-        buffer.append(request(2, conversation: "other", messages: [msg("user", "unrelated")]))
-        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "b")]))
-        XCTAssertNil(appended(buffer, id: 3))
-    }
-
-    func testTruncatedSnapshotIsNotUsedAndPrefixIsByteExact() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
-        buffer.append(request(1, truncated: true, messages: [msg("user", "a")]))
-        buffer.append(request(2, messages: [msg("user", "a"), msg("user", "é")]))
-        buffer.append(request(3, messages: [msg("user", "a"), msg("user", "e\u{301}"), msg("user", "b")]))
-        XCTAssertNil(appended(buffer, id: 2))
+        buffer.append(request(3, conversation: nil, messages: [msg("user", "a"), msg("user", "b")],
+                              delta: ModelMonitorRequestDelta(baseSequence: 2, skip: 1, kind: .messages)))
         XCTAssertNil(appended(buffer, id: 3))
     }
 
     func testOpenCodeFeedKeepsDeltaWithinItsOwnBuffer() {
         var feed = ModelMonitorFeed(capacity: 10)
         feed.append(request(1, component: "opencode_context", messages: [msg("user", "a")]))
-        feed.append(request(2, component: "opencode_context", messages: [msg("user", "a"), msg("user", "b")]))
+        feed.append(request(2, component: "opencode_context", messages: [msg("user", "a"), msg("user", "b")],
+                            delta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))
         let entries = feed.visibleEntries(component: "opencode_context")
         guard case let .event(event) = entries.last?.kind else { return XCTFail("expected event") }
         XCTAssertEqual(event.appendedMessages, [msg("user", "b")])
@@ -127,15 +138,15 @@ final class ModelMonitorConversationTests: XCTestCase {
     func testDeltaDoesNotChangePayloadOrCopy() {
         let payload = JSONValue.object(["messages": .array([.string("a"), .string("b")])])
         let event = ModelMonitorEvent(component: "worker", callID: "c", time: nil, kind: .request, payload: payload, truncated: false,
-                                      conversationID: "conv-1", requestMessages: [msg("user", "a")])
+                                      conversationID: "conv-1", requestMessages: [msg("user", "a")], sequence: 1)
         var buffer = ModelMonitorBuffer(capacity: 10)
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(event)))
         buffer.append(ModelMonitorEntry(id: 2, kind: .event(ModelMonitorEvent(component: "worker", callID: "c2", time: nil, kind: .request,
                                                                               payload: payload, truncated: false, conversationID: "conv-1",
-                                                                              requestMessages: [msg("user", "a"), msg("user", "b")]))))
+                                                                              requestMessages: [msg("user", "a"), msg("user", "b")], sequence: 2,
+                                                                              requestDelta: ModelMonitorRequestDelta(baseSequence: 1, skip: 1, kind: .messages)))))
         guard case let .event(displayed) = buffer.entries[1].kind else { return XCTFail("expected event") }
         XCTAssertEqual(displayed.appendedMessages, [msg("user", "b")])
-        // Payload and its copy text are the original formatted payload, unaffected by the delta.
         XCTAssertEqual(displayed.payload, payload)
         XCTAssertEqual(displayed.formattedPayload, ModelMonitorEvent(component: "worker", callID: "c2", time: nil, kind: .request,
                                                                      payload: payload, truncated: false).formattedPayload)
@@ -145,7 +156,6 @@ final class ModelMonitorConversationTests: XCTestCase {
         let hash = ModelMonitorDiagnostics.correlationHash(subscriptionID: "sub-1")
         XCTAssertEqual(hash.count, 16)
         XCTAssertTrue(hash.allSatisfy { "0123456789abcdef".contains($0) })
-        // SHA-256("abc") begins ba7816bf8f01cfea; the first eight bytes are the hash prefix.
         XCTAssertEqual(ModelMonitorDiagnostics.correlationHash(subscriptionID: "abc"), "ba7816bf8f01cfea")
     }
 
@@ -156,7 +166,6 @@ final class ModelMonitorConversationTests: XCTestCase {
                        "reason=server_gap;correlation_hash=h;actual=5")
         XCTAssertNil(diagnostics.note(.serverGap, now: start.addingTimeInterval(1), correlationHash: "h", actual: 6))
         XCTAssertNil(diagnostics.note(.serverGap, now: start.addingTimeInterval(2), correlationHash: "h", actual: 7))
-        // A different reason is not coalesced with the first.
         XCTAssertEqual(diagnostics.note(.sequenceJump, now: start.addingTimeInterval(2), correlationHash: "h", expected: 2, actual: 3),
                        "reason=sequence_jump;correlation_hash=h;expected=2;actual=3")
         XCTAssertEqual(diagnostics.note(.serverGap, now: start.addingTimeInterval(11), correlationHash: "h", actual: 8),
@@ -185,7 +194,6 @@ final class ModelMonitorConversationTests: XCTestCase {
         await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)"}"#.utf8))
         await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":1,"event":{"component":"worker","call_id":"c","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"secret body"},"truncated":false}}"#.utf8))
         await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":4,"event":{"component":"worker","call_id":"c","time":"2026-11-18T10:00:00Z","type":"response","payload":{"text":"secret body"},"truncated":false}}"#.utf8))
-        // Updates after connecting: subscribing, live, event 1, gap, event 4.
         for _ in 0..<5 { _ = await updates.next() }
         let recorded = lines.values
         let jumps = recorded.filter { $0.hasPrefix("reason=sequence_jump;") }
@@ -209,7 +217,6 @@ final class ModelMonitorConversationTests: XCTestCase {
         await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)"}"#.utf8))
         await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":1,"event":{"component":"worker","call_id":"old","time":"2026-11-18T10:00:00Z","type":"request","payload":{"model":"m"},"truncated":false}}"#.utf8))
         await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":2,"event":{"component":"worker","call_id":"bad","time":"2026-11-18T10:00:00Z","type":"request","payload":{"model":"m"},"truncated":false,"conversation_id":"x","request_messages":"not-a-list"}}"#.utf8))
-        // Updates after connecting: subscribing, live, old event, malformed-snapshot event.
         var events: [ModelMonitorEvent] = []
         for _ in 0..<4 {
             if let event = await updates.next()?.entryEvent { events.append(event) }
@@ -217,14 +224,12 @@ final class ModelMonitorConversationTests: XCTestCase {
         XCTAssertEqual(events.map(\.callID), ["old", "bad"])
         XCTAssertNil(events[0].conversationID)
         XCTAssertNil(events[0].requestMessages)
-        // Malformed snapshot drops only the snapshot; the event and its conversation ID still decode.
         XCTAssertEqual(events[1].conversationID, "x")
         XCTAssertNil(events[1].requestMessages)
         await channel.stop()
     }
 }
 
-/// Thread-safe collector for diagnostic lines emitted from the channel actor.
 final class DiagnosticLines: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
