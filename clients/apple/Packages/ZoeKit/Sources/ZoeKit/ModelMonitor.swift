@@ -47,18 +47,22 @@ public struct ModelMonitorSpan: Equatable, Sendable {
     /// Strict: any malformed span drops the whole set. Checks roles, ordering, UTF-8 boundaries, the exact heading before
     /// each block (`label:\n` first, `\n\n` plus heading after an earlier block), and that only the last block may be incomplete,
     /// ending at the capture cut. Text after the last span is not spanned; it is shown raw.
-    static func validated(_ spans: [ModelMonitorSpan]?, text: String?) -> [ModelMonitorSpan]? {
+    static func validated(_ spans: [ModelMonitorSpan]?, text: String?, truncated: Bool) -> [ModelMonitorSpan]? {
         guard let spans, !spans.isEmpty, spans.count <= maxCount, let text else { return nil }
         let bytes = Array(text.utf8)
         var previousEnd: Int?
         for (index, span) in spans.enumerated() {
             guard roles.contains(span.role), span.start >= 0, span.start <= span.end, span.end <= bytes.count,
                   isBoundary(span.start, bytes), isBoundary(span.end, bytes) else { return nil }
-            if !span.complete && (index != spans.count - 1 || span.end != bytes.count) { return nil }
+            if !span.complete && (!truncated || index != spans.count - 1 || span.end != bytes.count || span.end == span.start) { return nil }
             let from = previousEnd ?? 0
             let expected = Array((previousEnd == nil ? "" : "\n\n").utf8) + Array((label(span.role) + ":\n").utf8)
             guard span.start - from == expected.count, Array(bytes[from..<span.start]) == expected else { return nil }
             previousEnd = span.end
+        }
+        if let end = previousEnd, end < bytes.count {
+            let tail = bytes[end...]
+            guard tail.starts(with: [0x0A, 0x0A]) || (truncated && tail.elementsEqual([0x0A])) else { return nil }
         }
         return spans
     }
@@ -125,7 +129,8 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.conversationStart = conversationStart
         self.incomplete = incomplete
         self.requestMessages = requestMessages
-        self.requestSpans = kind == .request ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload)) : nil
+        self.requestSpans = component == "opencode_context" && kind == .request
+            ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload), truncated: truncated) : nil
     }
 
     /// The `text` field of an OpenCode-style payload, if present.
@@ -244,7 +249,7 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         // The component is part of the group, so the same ID in another component is never joined.
         let key = ConversationKey(component: event.component, id: conversation)
         // Replies and tool activity, even truncated ones, never change the request input baseline. Errors and unobserved requests end it.
-        if event.kind == .error || (event.kind == .request && event.incomplete) {
+        if event.kind == .error {
             baselines[key] = nil
             return entry
         }
@@ -252,7 +257,7 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         if let spans = event.requestSpans, let text = event.payloadText {
             return annotateSpans(entry, event, spans: spans, text: text, key: key)
         }
-        guard !event.truncated, let snapshot = event.requestMessages else {
+        guard !event.truncated, !event.incomplete, let snapshot = event.requestMessages else {
             baselines[key] = nil
             return entry
         }
@@ -266,15 +271,15 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
     }
 
     /// Suppresses the exact leading complete blocks shared with the baseline. Everything from the first difference on is shown,
-    /// including unverified partial tails. A shorter snapshot or a conversation start shares nothing.
+    /// including unverified partial tails. A conversation start shares nothing.
     private mutating func annotateSpans(_ entry: ModelMonitorEntry, _ event: ModelMonitorEvent, spans: [ModelMonitorSpan], text: String,
                                         key: ConversationKey) -> ModelMonitorEntry {
         let bytes = Array(text.utf8)
         let prints = spans.map { $0.fingerprint(in: bytes) }
         var annotated = event
-        if !event.conversationStart, case let .spans(prior)? = baselines[key]?.snapshot, prints.count >= prior.count {
+        if !event.conversationStart, case let .spans(prior)? = baselines[key]?.snapshot {
             var shared = 0
-            while shared < prior.count, prior[shared].complete, prints[shared] == prior[shared] { shared += 1 }
+            while shared < min(prior.count, prints.count), prior[shared].complete, prints[shared] == prior[shared] { shared += 1 }
             if shared > 0 { annotated.appendedFromSpan = shared }
         }
         baselines[key] = ConversationBaseline(entryID: entry.id, snapshot: .spans(prints))
@@ -511,7 +516,7 @@ public enum ModelMonitorPayloadText {
     static func renderBlock(_ role: String, _ content: String, complete: Bool, embeddedJSON: Bool) -> String {
         guard embeddedJSON, complete else { return content }
         switch role {
-        case "tool_result":
+        case "tool", "function", "tool_result":
             guard let value = decodedNested(content) else { return content }
             return lines(value, depth: 0, embeddedJSON: false).joined(separator: "\n")
         case "tool_call":

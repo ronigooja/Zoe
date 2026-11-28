@@ -21,10 +21,10 @@ final class ModelMonitorSpanTests: XCTestCase {
     }
 
     private func event(id callID: String, kind: ModelMonitorEventKind = .request, conversation: String? = "conv",
-                       truncated: Bool = false, text: String, spans: [ModelMonitorSpan]?) -> ModelMonitorEntry {
+                       truncated: Bool = false, incomplete: Bool = false, text: String, spans: [ModelMonitorSpan]?) -> ModelMonitorEntry {
         ModelMonitorEntry(id: 0, kind: .event(ModelMonitorEvent(
             component: "opencode_context", callID: callID, time: nil, kind: kind, payload: .object(["text": .string(text)]),
-            truncated: truncated, conversationID: conversation, requestSpans: spans)))
+            truncated: truncated, conversationID: conversation, incomplete: incomplete, requestSpans: spans)))
     }
 
     private func eventValue(_ entry: ModelMonitorEntry) -> ModelMonitorEvent {
@@ -41,7 +41,7 @@ final class ModelMonitorSpanTests: XCTestCase {
         return buffer
     }
 
-    private let longRead = #"read {"path":"/fixture/one.txt","lines":[1,2,3],"mode":"full"}"#
+    private let longRead = "read\n" + #"{"path":"/fixture/one.txt","lines":[1,2,3],"mode":"full"}"#
     private let longResult = #"{"files":[{"name":"one.txt","size":11},{"name":"two.txt","size":22}],"ok":true}"#
 
     // MARK: Two-round long tool conversation
@@ -59,8 +59,8 @@ final class ModelMonitorSpanTests: XCTestCase {
             ("assistant", "Both files read", false),
         ])
         let buffer = buffer([
-            event(id: "r1", text: round1.text, spans: round1.spans),
-            event(id: "r2", text: round2.text, spans: round2.spans),
+            event(id: "r1", truncated: true, text: round1.text, spans: round1.spans),
+            event(id: "r2", truncated: true, text: round2.text, spans: round2.spans),
         ])
         guard case let .event(second) = buffer.visibleEntries(component: "opencode_context").last?.kind else { return XCTFail() }
         XCTAssertEqual(second.appendedFromSpan, 2)
@@ -75,15 +75,27 @@ final class ModelMonitorSpanTests: XCTestCase {
         let round = build([
             ("user", "Read the fixture", true),
             ("tool_call", longRead, true),
-            ("tool_result", longResult, true),
+            ("tool", longResult, true),
             ("tool_result", #"{"partial":["#, false),
         ])
-        let value = eventValue(event(id: "t", text: round.text, spans: round.spans))
+        let value = eventValue(event(id: "t", truncated: true, text: round.text, spans: round.spans))
         let full = value.readableText(embeddedJSON: true)
-        XCTAssertTrue(full.contains("Tool call:\nread\npath: /fixture/one.txt"))
+        XCTAssertTrue(full.contains("Tool call:\nread\nlines:"))
+        XCTAssertTrue(full.contains("path: /fixture/one.txt"))
         XCTAssertTrue(full.contains("files:\n  - name: one.txt"))
         // The incomplete tool result is shown exactly as written, never interpreted.
         XCTAssertTrue(full.hasSuffix("Tool result:\n{\"partial\":["))
+    }
+
+    func testIncompleteSnapshotKeepsVerifiedPrefixAndShowsUnindexedTail() {
+        let round = build([("user", "repeat", true), ("assistant", "old reply", true)])
+        let prefix = build([("user", "repeat", true)])
+        let tail = "Tool result:\nunsupported but observed"
+        let entries = buffer([
+            event(id: "old", text: round.text, spans: round.spans),
+            event(id: "new", incomplete: true, text: prefix.text + "\n\n" + tail, spans: prefix.spans),
+        ]).entries
+        XCTAssertEqual(eventValue(entries[1]).appendedText(embeddedJSON: true), tail)
     }
 
     func testFullViewWithoutEmbeddedRenderingKeepsEveryBlockVerbatim() {
