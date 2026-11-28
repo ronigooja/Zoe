@@ -4,7 +4,7 @@ import XCTest
 
 final class ModelMonitorLocalAPITests: XCTestCase {
     private func allowed(_ request: String) -> Bool {
-        ModelMonitorLocalRequest.isAllowed(Data(request.utf8))
+        ModelMonitorLocalRequest.parse(Data(request.utf8)) != nil
     }
 
     func testOnlyExactRequestAndLoopbackHostAreAccepted() {
@@ -34,10 +34,22 @@ final class ModelMonitorLocalAPITests: XCTestCase {
         }
     }
 
+    func testComponentSelection() throws {
+        func parse(_ target: String) -> ModelMonitorLocalRequest.Request? {
+            ModelMonitorLocalRequest.parse(Data("GET \(target) HTTP/1.1\r\nHost: 127.0.0.1:47873\r\n\r\n".utf8))
+        }
+        XCTAssertNil(try XCTUnwrap(parse("/v1/model-monitor")).component)
+        XCTAssertEqual(try XCTUnwrap(parse("/v1/model-monitor?component=worker_2")).component, "worker_2")
+        XCTAssertNotNil(parse("/v1/model-monitor?component=" + String(repeating: "a", count: 128)))
+        for query in ["?component=", "?component=2worker", "?component=Worker", "?component=worker-x", "?component=worker%5f2", "?component=worker&x=1", "?component=worker&component=x", "?x=1", "?component=" + String(repeating: "a", count: 129)] {
+            XCTAssertNil(parse("/v1/model-monitor" + query), query)
+        }
+    }
+
     @MainActor
     func testSocketGetAndStop() async throws {
         let api = ModelMonitorLocalAPI()
-        api.start { Data("{\"ok\":true}".utf8) }
+        api.start { component in Data((component ?? "none").utf8) }
         defer { api.stop() }
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
@@ -54,9 +66,13 @@ final class ModelMonitorLocalAPITests: XCTestCase {
         let (data, response) = try XCTUnwrap(result)
         let http = try XCTUnwrap(response as? HTTPURLResponse)
         XCTAssertEqual(http.statusCode, 200)
-        XCTAssertEqual(String(data: data, encoding: .utf8), "{\"ok\":true}")
+        XCTAssertEqual(String(data: data, encoding: .utf8), "none")
         XCTAssertEqual(http.value(forHTTPHeaderField: "X-Content-Type-Options"), "nosniff")
         XCTAssertEqual(http.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        let selectedURL = try XCTUnwrap(URL(string: "http://127.0.0.1:47873/v1/model-monitor?component=worker"))
+        let (selected, selectedResponse) = try await session.data(from: selectedURL)
+        XCTAssertEqual((selectedResponse as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(String(data: selected, encoding: .utf8), "worker")
         api.stop()
         do {
             _ = try await session.data(from: ModelMonitorLocalAPI.url)

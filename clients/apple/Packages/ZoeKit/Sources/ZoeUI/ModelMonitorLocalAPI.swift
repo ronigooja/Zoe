@@ -15,7 +15,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
 
     public init() {}
 
-    public func start(snapshot: @escaping @MainActor () -> Data) {
+    public func start(snapshot: @escaping @MainActor (String?) -> Data) {
         guard listener == nil else { return }
         listenerFailed = false
         let generation = UUID()
@@ -57,7 +57,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
         connections.removeAll()
     }
 
-    private func accept(_ connection: NWConnection, snapshot: @escaping @MainActor () -> Data) {
+    private func accept(_ connection: NWConnection, snapshot: @escaping @MainActor (String?) -> Data) {
         guard case let .hostPort(host, _) = connection.endpoint,
               host == NWEndpoint.Host("127.0.0.1"),
               connections.count < connectionLimit else {
@@ -73,7 +73,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
         receive(id, data: Data(), snapshot: snapshot)
     }
 
-    private func receive(_ id: UUID, data: Data, snapshot: @escaping @MainActor () -> Data) {
+    private func receive(_ id: UUID, data: Data, snapshot: @escaping @MainActor (String?) -> Data) {
         guard let connection = connections[id] else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: headerLimit - data.count) { [weak self] chunk, _, complete, error in
             Task { @MainActor in
@@ -81,8 +81,11 @@ public final class ModelMonitorLocalAPI: ObservableObject {
                 var data = data
                 if let chunk { data.append(chunk) }
                 if data.range(of: Data("\r\n\r\n".utf8)) != nil {
-                    let valid = ModelMonitorLocalRequest.isAllowed(data)
-                    self.respond(id, status: valid ? "200 OK" : "400 Bad Request", body: valid ? snapshot() : Data())
+                    if let request = ModelMonitorLocalRequest.parse(data) {
+                        self.respond(id, status: "200 OK", body: snapshot(request.component))
+                    } else {
+                        self.respond(id, status: "400 Bad Request", body: Data())
+                    }
                 } else if data.count >= self.headerLimit || complete || error != nil {
                     self.close(id)
                 } else {
@@ -108,26 +111,42 @@ public final class ModelMonitorLocalAPI: ObservableObject {
 }
 
 enum ModelMonitorLocalRequest {
-    static func isAllowed(_ data: Data) -> Bool {
+    struct Request {
+        let component: String?
+    }
+
+    static func parse(_ data: Data) -> Request? {
         guard let end = data.range(of: Data("\r\n\r\n".utf8)),
-              let text = String(data: data[..<end.lowerBound], encoding: .ascii) else { return false }
+              let text = String(data: data[..<end.lowerBound], encoding: .ascii) else { return nil }
         let lines = text.components(separatedBy: "\r\n")
-        guard lines.first == "GET /v1/model-monitor HTTP/1.1" else { return false }
+        guard let first = lines.first, first.hasPrefix("GET /v1/model-monitor"), first.hasSuffix(" HTTP/1.1") else { return nil }
+        let target = first.dropFirst("GET /v1/model-monitor".count).dropLast(" HTTP/1.1".count)
+        var component: String?
+        if !target.isEmpty {
+            guard target.hasPrefix("?component=") else { return nil }
+            let name = target.dropFirst("?component=".count)
+            let bytes = name.utf8
+            guard (1...128).contains(bytes.count), let firstByte = bytes.first,
+                  (97...122).contains(firstByte), bytes.dropFirst().allSatisfy({
+                      (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+                  }) else { return nil }
+            component = String(name)
+        }
         var hosts = 0
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { return false }
+            guard let colon = line.firstIndex(of: ":") else { return nil }
             let name = line[..<colon].lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty, name.utf8.allSatisfy({ byte in
                 (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45
-            }), !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return false }
-            if name == "origin" || name == "transfer-encoding" || name == "content-length" { return false }
-            if name == "sec-fetch-site" && value.lowercased() != "same-origin" && value.lowercased() != "none" { return false }
+            }), !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return nil }
+            if name == "origin" || name == "transfer-encoding" || name == "content-length" { return nil }
+            if name == "sec-fetch-site" && value.lowercased() != "same-origin" && value.lowercased() != "none" { return nil }
             if name == "host" {
                 hosts += 1
-                if value.lowercased() != "127.0.0.1:47873" { return false }
+                if value.lowercased() != "127.0.0.1:47873" { return nil }
             }
         }
-        return hosts == 1
+        return hosts == 1 ? Request(component: component) : nil
     }
 }
