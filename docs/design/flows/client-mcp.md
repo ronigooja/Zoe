@@ -24,6 +24,8 @@ OpenCode registers one fixed local MCP entry, `zoe-client`, provided by Zoe. Add
 
 The server never supplies a command, argument or path for the client to run; it can only name an `mcp_id` already in the client registry. An unknown or disabled `mcp_id` fails immediately with `mcp_unavailable`.
 
+Worker permission rules allow every action matching `zoe-client_*` in every permission tier, so adding a client MCP needs no server change. Only the client's per-MCP switch decides whether a tool exists; other MCP servers keep their own explicit rules.
+
 Each MCP has its own switch, default off, and its own auto-off timer, shown beside the switch. Turning a switch off or letting its timer expire terminates the child process and fails that MCP's pending requests with `mcp_disabled`. Other MCPs are unaffected. Any `tools/call` for that MCP resets its idle timer. Client settings own the timer, with a default of 30 minutes; it is not a server limit.
 
 Launch options belong to the registry entry and are set only by the user in client settings, never by the model or server. Changing one restarts that child process: pending requests fail with `mcp_restarted` and refs or sessions the MCP issued before the restart are invalid. For `agent-desktop mcp`, the option `headed` defaults to off; the process starts without `--headed`, so actions are semantic and do not move the user's pointer or focus. With it on, `--headed` is added and click, type, clear and scroll try physical input first.

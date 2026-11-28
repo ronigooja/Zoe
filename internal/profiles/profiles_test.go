@@ -1,6 +1,8 @@
 package profiles
 
 import (
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/ronigooja/Zoe/contracts"
@@ -14,6 +16,64 @@ func evaluate(rules []contracts.PermissionRule, action, resource string) string 
 		}
 	}
 	return effect
+}
+
+func evaluateWildcard(rules []contracts.PermissionRule, action, resource string) string {
+	match := func(pattern, value string) bool {
+		pattern = regexp.QuoteMeta(pattern)
+		pattern = strings.ReplaceAll(pattern, `\*`, `(?s:.*)`)
+		pattern = strings.ReplaceAll(pattern, `\?`, `(?s:.)`)
+		return regexp.MustCompile(`\A` + pattern + `\z`).MatchString(value)
+	}
+	effect := "ask"
+	for _, r := range rules {
+		if match(r.Action, action) && match(r.Resource, resource) {
+			effect = r.Effect
+		}
+	}
+	return effect
+}
+
+func TestClientMCPWildcardPermissions(t *testing.T) {
+	for _, tier := range []string{TierReadOnlyResearch, TierWorkspaceReadWrite, TierExternalPaths} {
+		t.Run(tier, func(t *testing.T) {
+			rules, _, err := EffectivePermissionSet(Profile{PermissionTier: tier}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateRuleset(rules, tier); err != nil {
+				t.Fatalf("generated rules rejected: %v", err)
+			}
+			for _, action := range []string{"zoe-client_agent-desktop_desktop_snapshot", "zoe-client_agent-desktop_desktop_click"} {
+				if got := evaluateWildcard(rules, action, "*"); got != "allow" {
+					t.Errorf("%s: got %s, want allow", action, got)
+				}
+			}
+			for _, action := range []string{"other_server_tool", "zoe_client_x", "zoe-clientx_tool"} {
+				if got := evaluateWildcard(rules, action, "*"); got != "deny" {
+					t.Errorf("%s: got %s, want deny", action, got)
+				}
+			}
+			if tier == TierReadOnlyResearch && evaluateWildcard(rules, "scrapling_browser_actions", "*") != "deny" {
+				t.Error("read-only tier allowed scrapling_browser_actions")
+			}
+		})
+	}
+}
+
+func TestEvaluateWildcardSemantics(t *testing.T) {
+	rules := []contracts.PermissionRule{
+		{Action: "x*", Resource: "r?", Effect: "allow"},
+		{Action: "xy", Resource: "r?", Effect: "deny"},
+	}
+	for _, tc := range []struct{ action, resource, want string }{
+		{"x", "r1", "allow"}, {"xyz", "ra", "allow"}, {"xy", "r1", "deny"},
+		{"x", "r", "ask"}, {"x", "r12", "ask"}, {"ax", "r1", "ask"},
+	} {
+		if got := evaluateWildcard(rules, tc.action, tc.resource); got != tc.want {
+			t.Errorf("action %q resource %q: got %s, want %s", tc.action, tc.resource, got, tc.want)
+		}
+	}
 }
 
 func TestStewardWorkerSystemPrompt(t *testing.T) {
