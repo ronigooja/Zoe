@@ -142,7 +142,9 @@ func TestRegisterDebugLogsAreMetadataOnly(t *testing.T) {
 	f.output = "PRIVATE_COMPACT"
 	logs := captureRegisterLogs(t)
 	logging.SetLevel(logging.Debug)
-	f.rebuild(f.now)
+	if err := f.r.RebuildCompact(context.Background(), f.now); err != nil {
+		t.Fatal(err)
+	}
 	f.output = `{"route":"task","request":"PRIVATE_RESTATEMENT"}`
 	if _, err := f.r.Route(context.Background(), f.owner, "PRIVATE_SENTENCE", f.now); err != nil {
 		t.Fatal(err)

@@ -70,9 +70,9 @@ func TestClientProtocolAndLogging(t *testing.T) {
 		if strings.Contains(logs.String(), "PRIVATE_TOKEN") {
 			t.Fatal("token leaked")
 		}
-		for _, value := range []string{"PRIVATE_QUERY", "PRIVATE_RESPONSE", "PRIVATE_REQUEST", "PRIVATE_INGEST", "component=memory_ingest", "component=memory_search", "component=memory_write"} {
-			if strings.Contains(logs.String(), value) != (level == logging.Debug) {
-				t.Errorf("level=%v missing/unexpected %s", level, value)
+		for _, value := range []string{"PRIVATE_QUERY", "PRIVATE_RESPONSE", "PRIVATE_REQUEST", "PRIVATE_INGEST"} {
+			if strings.Contains(logs.String(), value) {
+				t.Errorf("level=%v logged private fixture marker %s", level, value)
 			}
 		}
 	}
