@@ -64,9 +64,10 @@ export function requestCapture(body) {
   }
   function addCall(call, args, status) {
     const text = toolText(call?.name, args)
-    const verified = typeof call?.name === "string" && call.name !== "" && typeof args === "string" && !unfinished(status)
-    if (!text && !verified) return unavailable()
-    incomplete ||= !verified
+    const fullyObserved = typeof call?.name === "string" && typeof args === "string"
+    const verified = fullyObserved && call.name !== "" && !unfinished(status)
+    if (!text && !fullyObserved) return unavailable()
+    incomplete ||= !fullyObserved || unfinished(status)
     add("tool_call", text, "Tool call", verified)
   }
   function addText(role, value, label = role, status) {
@@ -75,7 +76,7 @@ export function requestCapture(body) {
     const text = structured ?? textOf(value)
     if (!text && !verified) return unavailable()
     const tool = ["tool", "function", "tool_result"].includes(role)
-    const fullyObserved = structured !== undefined || (!tool && Array.isArray(value) && value.every(part =>
+    const fullyObserved = structured !== undefined || (Array.isArray(value) && value.every(part =>
       attachmentTypes.has(part?.type) || structuredText([part]) !== undefined))
     incomplete ||= !fullyObserved || unfinished(status)
     if (text || tool) add(role, text, label, verified)
@@ -112,36 +113,36 @@ export function requestCapture(body) {
       unavailable()
     }
   }
-  const text = flattenBlocks(blocks)
-  return referenced ? { text, incomplete } : { text, blocks, incomplete }
+  return { text: flattenBlocks(blocks), blocks, incomplete }
 }
 
 const unfinished = status => ["incomplete", "in_progress", "failed", "cancelled"].includes(status)
 const blockText = (label, text) => label === null ? text : `${label}:\n${text}`
 const flattenBlocks = blocks => blocks.map(({ label, text }) => blockText(label, text)).join("\n\n")
 
-function matchingBlockEnd(text, offset, label, content, continued) {
-  const block = `${continued ? "\n\n" : ""}${blockText(label, content)}`
-  const end = offset + block.length
-  if (text.startsWith(block, offset) && (end === text.length || text.startsWith("\n\n", end))) return end
-}
-
-export function requestSpans(blocks, redacted, secrets) {
+export function requestSpans(blocks, redacted, secrets, sparse = false) {
+  if (!blocks?.length) return undefined
   const spans = []
-  let offset = 0, bytes = 0
-  for (const block of blocks ?? []) {
-    if (!block.verified) break
-    const content = clean(block.text, secrets)
-    // Filtering can cross a label or a block boundary. Index only content
-    // that still matches the independently filtered display at that position.
-    const next = matchingBlockEnd(redacted, offset, block.label, content, spans.length > 0)
-    if (next === undefined) break
-    const start = bytes + (spans.length ? 2 : 0) + block.label.length + 2
+  let index = 0, offset = 0, bytes = 0, prefix = 0
+  for (; index < blocks.length; index++) {
+    const block = blocks[index]
+    if (!block.verified && !sparse) break
+    const separator = index ? "\n\n" : ""
+    const label = block.verified ? `${block.label}:\n` : ""
+    const content = clean(block.verified ? block.text : blockText(block.label, block.text), secrets)
+    const segment = separator + label + content
+    const next = offset + segment.length
+    if (!redacted.startsWith(segment, offset) || (next !== redacted.length && !redacted.startsWith("\n\n", next))) break
+    const start = bytes + separator.length + label.length
     const end = start + encoder.encode(content).length
-    spans.push({ role: block.role, start, end, complete: true })
+    if (block.verified) {
+      spans.push({ role: block.role, start, end, complete: true })
+      if (prefix === index) prefix++
+    }
     offset = next
     bytes = end
   }
+  if (index !== blocks.length || offset !== redacted.length) spans.length = prefix
   return spans.length ? spans : undefined
 }
 
@@ -343,8 +344,14 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_fresh_model_conversation } = value
-        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: supports_request_spans === true, freshConversation: supports_fresh_model_conversation === true } : undefined
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation } = value
+        return generation && boot && run_id && attempt_id && fence ? {
+          fields: { generation, boot, run_id, attempt_id, fence },
+          conversationMetadata: conversation_metadata === true,
+          requestSpans: supports_request_spans === true,
+          sparseRequestSpans: supports_sparse_request_spans === true,
+          freshConversation: supports_fresh_model_conversation === true,
+        } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
       return pending
@@ -375,8 +382,8 @@ export default {
         if (incomplete) body.incomplete = true
       }
       if (type === "request" && call.firstPrimary && call.lease.freshConversation) body.first_primary_send = true
-      if (call.lease.requestSpans && type === "request" && blocks) {
-        const spans = requestSpans(blocks, text, secrets)
+      if ((call.lease.requestSpans || call.lease.sparseRequestSpans) && type === "request" && blocks) {
+        const spans = requestSpans(blocks, text, secrets, call.lease.sparseRequestSpans)
         if (spans) body.request_spans = spans
       } else if (metadata && type === "request" && blocks && !incomplete) {
         const messages = legacyRequestMessages(blocks, text, secrets)

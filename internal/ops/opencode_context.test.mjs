@@ -55,9 +55,12 @@ test("derives ordered blocks only from the actual request", () => {
   ]) {
     const delta = requestCapture(body)
     assert.equal(delta.incomplete, true)
-    assert.equal(delta.blocks, undefined)
     assert.match(delta.text, /references earlier context/)
     assert.doesNotMatch(delta.text, /opaque/)
+    assert.equal(indexed(body).spans, undefined)
+    assert.deepEqual(indexed(body, [], true).spans, [
+      { role: "user", start: Buffer.byteLength(delta.text) - 4, end: Buffer.byteLength(delta.text), complete: true },
+    ])
   }
   const image = requestCapture({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] })
   assert.equal(image.text, "user:\n[non-text attachment]")
@@ -65,10 +68,10 @@ test("derives ordered blocks only from the actual request", () => {
   assert.equal(indexed({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] }).spans, undefined)
 })
 
-function indexed(body, secrets = []) {
+function indexed(body, secrets = [], sparse = false) {
   const capture = requestCapture(body)
   const text = clean(capture.text, secrets)
-  return { text, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, secrets) }
+  return { text, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, secrets, sparse) }
 }
 
 test("indexes all redacted UTF-8 content beyond prior text limits", () => {
@@ -86,15 +89,47 @@ test("indexes all redacted UTF-8 content beyond prior text limits", () => {
   assert.equal(result.spans[1].end, bytes.length)
 })
 
-test("does not index a tool block with an unsupported content part", () => {
-  const partial = indexed({ input: [
+test("indexes complete tools after unverified blocks only with sparse support", () => {
+  const body = { input: [
     { role: "developer", content: "ok" },
-    { type: "function_call_output", output: [{ type: "text", text: '{"observed":true}' }, { type: "unsupported" }] },
-    { role: "assistant", content: "later" },
-  ] })
+    { type: "unsupported", envelope: "opaque" },
+    { type: "function_call_output", output: [{ type: "text", text: '好🙂 fixture-secret\n\nTool call:\nread\n{"observed":true}' }, { type: "unsupported" }] },
+    { type: "function_call", name: "read", arguments: '{"observed":true}' },
+    { type: "function_call_output", status: "in_progress", output: '{"partial":' },
+    { type: "function_call_output", output: '{"complete":"界"}' },
+  ] }
+  const partial = indexed(body, ["fixture-secret"], true)
+  const bytes = Buffer.from(partial.text)
+  const prefix = { role: "developer", start: 11, end: 13, complete: true }
   assert.equal(partial.incomplete, true)
-  assert.deepEqual(partial.spans, [{ role: "developer", start: 11, end: 13, complete: true }])
-  assert.equal(partial.text.slice(13), '\n\nTool result:\n{"observed":true}\n\nassistant:\nlater')
+  assert.doesNotMatch(partial.text, /opaque|fixture-secret/)
+  assert.deepEqual(indexed(body, ["fixture-secret"]).spans, [prefix])
+  const call = 'read\n{"observed":true}'
+  const result = '{"complete":"界"}'
+  assert.deepEqual(partial.spans, [prefix, {
+    role: "tool_call", start: bytes.lastIndexOf(call), end: bytes.lastIndexOf(call) + Buffer.byteLength(call), complete: true,
+  }, {
+    role: "tool_result", start: bytes.lastIndexOf(result), end: bytes.length, complete: true,
+  }])
+  assert.equal(bytes.subarray(prefix.end, partial.spans[1].start).toString(), '\n\n[Model content unavailable]\n\nTool result:\n好🙂 [redacted]\n\nTool call:\nread\n{"observed":true}\n\nTool call:\n')
+  assert.equal(bytes.subarray(partial.spans[1].end, partial.spans[2].start).toString(), '\n\nTool result:\n{"partial":\n\nTool result:\n')
+
+  const unsafe = indexed(body, ["fixture-secret", '{"partial":\n\nTool result:'], true)
+  assert.match(unsafe.text, /\n\nTool result:\n\[redacted\]\n\{"complete":"界"\}$/)
+  assert.deepEqual(unsafe.spans, [prefix])
+  assert.equal(indexed({ input: body.input.slice(1) }, ['{"partial":\n\nTool result:'], true).spans, undefined)
+})
+
+test("attachment placeholders prevent indexing the block without implying incomplete capture", () => {
+  const body = { input: [
+    { type: "function_call_output", output: [{ type: "text", text: '{"literal":true}' }, { type: "input_file", file_id: "opaque" }] },
+    { type: "function_call_output", output: '{"later":true}' },
+  ] }
+  const result = indexed(body, [], true)
+  assert.equal(result.incomplete, false)
+  assert.equal(result.text, 'Tool result:\n{"literal":true}\n[non-text attachment]\n\nTool result:\n{"later":true}')
+  assert.deepEqual(result.spans, [{ role: "tool_result", start: result.text.indexOf('{"later":true}'), end: result.text.length, complete: true }])
+  assert.equal(indexed(body).spans, undefined)
 })
 
 test("native reasoning carriers do not mask complete adjacent tool blocks", () => {
@@ -175,8 +210,8 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     const hooks = new Map(), sent = []
     let deliver, count = 2, supportSpans = true, supportFresh = true
     const result = new Promise(resolve => { deliver = resolve })
-    globalThis.fetch = async (_url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}) })
+    globalThis.fetch = async (url, options) => {
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
@@ -238,6 +273,28 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
 
     supportSpans = true
     supportFresh = true
+    count = 7
+    const negotiated = new Promise(resolve => { deliver = resolve })
+    const gap = JSON.stringify({ input: [
+      { role: "user", content: "question" },
+      { role: "user", content: [{ type: "input_image", image_url: "opaque" }] },
+      { type: "function_call", name: "", arguments: '{"literal":true}' },
+      { type: "function_call_output", output: "{}" },
+    ] })
+    hooks.get("experimental.ws.send")({ ...event, sessionID: "prefix-session", frame: gap })
+    hooks.get("experimental.ws.send")({ ...event, sessionID: "sparse-session", frame: gap })
+    const negotiation = (await Promise.race([negotiated, new Promise((_, reject) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => reject(new Error("negotiated requests timed out")), 2000)
+    })])).slice(5)
+    const prefix = negotiation.find(value => value.request_spans?.length === 1)
+    const sparse = negotiation.find(value => value.request_spans?.length === 2)
+    assert.ok(prefix && sparse)
+    assert.equal(sparse.text, prefix.text)
+    assert.equal(sparse.incomplete, undefined)
+    assert.equal(sparse.first_primary_send, true)
+    assert.deepEqual(sparse.request_spans, [...prefix.request_spans, { role: "tool_result", start: sparse.text.length - 2, end: sparse.text.length, complete: true }])
+
     const size = 34
     count += size * 2
     const burst = new Promise(resolve => { deliver = resolve })
@@ -259,7 +316,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     const observations = (await Promise.race([burst, new Promise((_, reject) => {
       clearTimeout(timer)
       timer = setTimeout(() => reject(new Error("burst observation timed out")), 2000)
-    })])).slice(5)
+    })])).slice(7)
     const first = observations.find(body => body.text === "Tool result:\n" + largeResult)
     assert.ok(first)
     assert.equal(first.truncated, false)
