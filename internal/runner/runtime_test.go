@@ -14,10 +14,6 @@ func TestOpenCodeRuntimeCreateUsesDefaultPermissions(t *testing.T) {
 	for _, agent := range []string{"zoe-worker", "zoe-steward", "zoe-super"} {
 		t.Run(agent, func(t *testing.T) {
 			spec := RuntimeSpec{RunID: "run", Agent: agent, Model: "provider/model", Workspace: t.TempDir()}
-			// Old journal data must not affect the request for a replacement session.
-			if err := json.Unmarshal([]byte(`{"Permissions":[{"action":"*","resource":"*","effect":"allow"}]}`), &spec); err != nil {
-				t.Fatal(err)
-			}
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

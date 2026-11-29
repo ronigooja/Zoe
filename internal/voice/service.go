@@ -224,6 +224,9 @@ func Register(server *control.Server, store *storage.Store, cfg Config) error {
 	if err := server.RegisterTaskSourceHandler("voice", svc.admitVoiceTask); err != nil {
 		return err
 	}
+	if err := server.RegisterAppendOutcomeHandler(svc.queueAppendOutcomeTx); err != nil {
+		return err
+	}
 	svc.Start()
 	if cfg.IngestEnabled {
 		if err := server.RegisterRunnerRoutes(func(mux *http.ServeMux) {

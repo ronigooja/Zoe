@@ -243,6 +243,7 @@ func TestTaskAppendWaitingPersistsMessageAndTransitionsThroughServerPolicy(t *te
 	if _, err := server.store.DB().Exec(`UPDATE tasks SET status='waiting',interaction_state='awaiting_message' WHERE id='entries-task'`); err != nil {
 		t.Fatal(err)
 	}
+	seedWaitingAppendRun(t, server, "worker_question")
 	result, events, err := appendTaskMessageForTest(t, server, "entries-task", "continue", 1)
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +261,15 @@ func TestTaskAppendWaitingPersistsMessageAndTransitionsThroughServerPolicy(t *te
 	}
 	if status != "waiting" || interaction != "awaiting_message" || count != 1 {
 		t.Fatalf("server policy not durable: status=%q interaction=%q count=%d", status, interaction, count)
+	}
+}
+
+func seedWaitingAppendRun(t *testing.T, server *Server, kind string) {
+	t.Helper()
+	if _, err := server.store.DB().Exec(`INSERT INTO runs(id,task_id,attempt_id,status,fence,authorized_device_id,command_id,goal,profile_id,harness,runtime_route_id,model_route_id,role,started_at) VALUES('run-1','entries-task','attempt','active',1,'entries-device','cmd','goal','worker','opencode','runtime','model','worker','2026-10-24T12:00:00Z');
+UPDATE tasks SET interaction_run_id='run-1',interaction_action_digest='digest-1' WHERE id='entries-task';
+INSERT INTO pending_runtime_actions(id,task_id,run_id,fence,request_id,kind,action_digest,expires_at,created_at) VALUES('action','entries-task','run-1',1,'request',?,'digest-1','2026-10-24T14:00:00Z','2026-10-24T12:00:00Z')`, kind); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -290,6 +300,7 @@ func TestAmbiguousConfirmationIsRetainedButDoesNotAuthorize(t *testing.T) {
 	if _, err := server.store.DB().Exec(`UPDATE tasks SET status='waiting',interaction_state='explicit_confirmation',interaction_scope='delete:project',interaction_run_id='run-1',interaction_action_digest='digest-1',interaction_expires_at=?,interaction_expected_version=1 WHERE id='entries-task'`, expires); err != nil {
 		t.Fatal(err)
 	}
+	seedWaitingAppendRun(t, server, "permission_requested")
 	result, events, err := appendTaskMessageForTest(t, server, "entries-task", "可以", 1)
 	if err != nil {
 		t.Fatal(err)
@@ -320,6 +331,7 @@ func TestExplicitConfirmationAppendDoesNotAnswerOrAuthorize(t *testing.T) {
 	if _, err := server.store.DB().Exec(`UPDATE tasks SET status='waiting',interaction_state='explicit_confirmation',interaction_scope='delete:project',interaction_run_id='run-1',interaction_action_digest='digest-1',interaction_expires_at=?,interaction_expected_version=1 WHERE id='entries-task'`, expires); err != nil {
 		t.Fatal(err)
 	}
+	seedWaitingAppendRun(t, server, "permission_requested")
 	result, _, err := appendTaskMessageForTest(t, server, "entries-task", "confirm", 1)
 	if err != nil {
 		t.Fatal(err)

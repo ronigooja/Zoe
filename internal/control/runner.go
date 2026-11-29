@@ -775,6 +775,10 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, apiError(409, "termination_unproven", "termination requires verified host-session interruption for the bound session", nil))
 			return
 		}
+		if proof.RuntimeRequestsDrained && (!hostProof || observation.Kind != "runtime_terminated" || observation.Error != "completed") {
+			writeError(w, apiError(409, "invalid_request_drain", "request drain requires a successful host-session completion", nil))
+			return
+		}
 	}
 	if observation.Kind == "no_effect_terminal" {
 		reconciled := observation.NoEffectProof != nil && observation.NoEffectProof.Reconciliation != nil
@@ -1182,7 +1186,15 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		if err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM pending_runtime_actions WHERE run_id=? AND authorization_used=0`, runID).Scan(&pendingCount); err != nil {
+		if desired == "run" && observation.TerminationProof.RuntimeRequestsDrained && resultCount > 0 && failureCount == 0 {
+			// This proof covers both request lists on the bound session, checked
+			// before cleanup. It is not an acknowledgement of a submitted answer.
+			if _, err = tx.ExecContext(r.Context(), `UPDATE pending_runtime_actions SET decision='runtime_closed' WHERE task_id=? AND run_id=? AND fence=? AND kind IN ('worker_question','permission_requested') AND decision='' AND authorization_used=0`, taskID, runID, fence); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
+		if err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM pending_runtime_actions WHERE run_id=? AND fence=? AND authorization_used=0 AND decision<>'runtime_closed'`, runID, fence).Scan(&pendingCount); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -1192,9 +1204,18 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 		} else if failureCount > 0 || observation.Error == "tool_step_limit" {
 			nextRunStatus, nextTaskStatus = "failed", "failed"
 		} else if pendingCount > 0 {
-			// A final-looking output cannot answer a pending runtime question
-			// or grant permission. Preserve its scoped interaction and live run.
-			nextRunStatus = status
+			// Termination ends the run, but it does not answer or revoke a
+			// request whose disappearance was not established.
+			nextRunStatus = "stopped"
+			if observation.TerminationProof.RuntimeRequestsDrained {
+				// A user reply may have committed while the Runner was finishing.
+				// Request disappearance cannot acknowledge or replay that reply.
+				nextTaskStatus = "paused"
+				if _, err = tx.ExecContext(r.Context(), `UPDATE tasks SET error=? WHERE id=?`, "The run ended before delivery of the accepted response could be confirmed.", taskID); err != nil {
+					writeError(w, err)
+					return
+				}
+			}
 		} else if resultCount > 0 {
 			completeResult = true
 		} else {
@@ -1254,6 +1275,12 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 				writeError(w, err)
 				return
 			}
+		}
+	}
+	if nextRunStatus == "stopped" || nextRunStatus == "failed" || completeResult {
+		if err = s.closeRunAppends(r.Context(), tx, runID, taskID, taskVersion, now); err != nil {
+			writeError(w, err)
+			return
 		}
 	}
 	if err = appendEventTx(r.Context(), tx, contracts.Event{Type: eventKind, OccurredAt: now, SubjectID: "", AggregateType: "run", AggregateID: runID, AggregateVersion: int64(fence), Payload: raw(map[string]any{"run_id": runID, "task_id": taskID, "attempt_id": attempt, "kind": observation.Kind, "task_status": nextTaskStatus, "result": taskResult})}); err != nil {

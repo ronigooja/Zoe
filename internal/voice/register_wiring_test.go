@@ -53,7 +53,7 @@ func registerDisabledHTTPServer(t *testing.T, cfg Config) (*httptest.Server, *st
 
 func TestResolvedRequestHandoffFoundation(t *testing.T) {
 	const full = "Delete the lunar mission draft from the research directory. Preserve all published reports."
-	for _, action := range []string{"new", "append", "append_pending", "answer", "answer_stale", "continue", "clarify", "report", "cancel", "redisplay", "foreign", "chat", "none", "missing", "stale"} {
+	for _, action := range []string{"new", "append", "append_pending", "append_stopped", "answer", "answer_stale", "continue", "clarify", "report", "cancel", "redisplay", "foreign", "chat", "none", "missing", "stale"} {
 		t.Run(action, func(t *testing.T) {
 			var selected string
 			var changeFacts func()
@@ -95,7 +95,7 @@ func TestResolvedRequestHandoffFoundation(t *testing.T) {
 						changeFacts = nil
 					}
 					return steward.Choice{Action: steward.ActionAppend, TaskID: &selected}, nil
-				case "append_pending":
+				case "append_pending", "append_stopped":
 					return steward.Choice{Action: steward.ActionAppend, TaskID: &selected}, nil
 				case "answer":
 					return steward.Choice{Action: steward.ActionAnswer, TaskID: &selected, QuestionID: &questionID}, nil
@@ -121,8 +121,13 @@ func TestResolvedRequestHandoffFoundation(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if action == "append_pending" || action == "answer" {
+				if action == "append_pending" || action == "append_stopped" || action == "answer" {
 					seedHandoffQuestion(t, store, selected, questionID)
+				}
+				if action == "append_stopped" {
+					if _, err := store.DB().Exec(`UPDATE runs SET status='stopped' WHERE task_id=?`, selected); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			before := 0
@@ -177,12 +182,17 @@ func TestResolvedRequestHandoffFoundation(t *testing.T) {
 				if err := store.DB().QueryRow(`SELECT status FROM tasks WHERE id=?`, selected).Scan(&status); err != nil || status != "canceled" {
 					t.Fatalf("cancel status=%q err=%v", status, err)
 				}
-			case "report", "clarify", "none", "missing", "foreign", "answer_stale":
+			case "report", "clarify", "none", "missing", "foreign", "answer_stale", "append_stopped":
 				want := stewardErrorSpeech
 				if action == "report" {
 					want = "The draft task is queued."
 				} else if action == "clarify" {
 					want = "Which draft?"
+				} else if action == "append_stopped" {
+					want = appendUnavailableSpeech
+					if n := writeJobCount(t, store, `SELECT count(*) FROM voice_task_inputs WHERE turn_id='current'`); n != 0 {
+						t.Fatalf("stopped append accepted: %d", n)
+					}
 				}
 				var reply string
 				if err := store.DB().QueryRow(`SELECT text FROM voice_fast_replies WHERE turn_id='current'`).Scan(&reply); err != nil || reply != want {
@@ -212,6 +222,29 @@ func TestResolvedRequestHandoffFoundation(t *testing.T) {
 				}
 				if err := store.DB().QueryRow(`SELECT count(*) FROM task_entries WHERE task_id=?`, selected).Scan(&n); err != nil || n != 2 {
 					t.Fatalf("replay entries=%d err=%v", n, err)
+				}
+			}
+			if action == "append_pending" {
+				var entryID string
+				if err := store.DB().QueryRow(`SELECT entry_id FROM voice_task_inputs WHERE turn_id='current'`).Scan(&entryID); err != nil {
+					t.Fatal(err)
+				}
+				tx, err := store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				for range 2 {
+					if err := (&Service{}).queueAppendOutcomeTx(t.Context(), tx, entryID, "unconfirmed", time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				var text, status string
+				if err := store.DB().QueryRow(`SELECT text,status FROM voice_fast_replies WHERE turn_id='current'`).Scan(&text, &status); err != nil || status != "pending" || !strings.Contains(text, "could be confirmed") {
+					t.Fatalf("append feedback=%q status=%s err=%v", text, status, err)
 				}
 			}
 		})

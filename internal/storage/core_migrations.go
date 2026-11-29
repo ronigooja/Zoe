@@ -6,6 +6,15 @@ import (
 )
 
 func RegisterCoreMigrations(s *Store) error {
+	if err := s.RegisterMigration(Migration{Namespace: "core", Version: 18, Name: "run_append_outcomes", Up: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TABLE run_append_outcomes (
+run_id TEXT NOT NULL REFERENCES runs(id), entry_id TEXT NOT NULL REFERENCES task_entries(id),
+status TEXT NOT NULL CHECK(status IN ('started','not_sent','unconfirmed')), PRIMARY KEY(run_id,entry_id));
+CREATE INDEX run_append_outcomes_final ON run_append_outcomes(entry_id) WHERE status IN ('not_sent','unconfirmed');`)
+		return err
+	}}); err != nil {
+		return err
+	}
 	if err := s.RegisterMigration(Migration{Namespace: "core", Version: 17, Name: "task_summary_result", Up: func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN summary_result TEXT;
 CREATE INDEX tasks_pending_summary ON tasks(created_at,id) WHERE status='complete' AND summary_result IS NULL;`)

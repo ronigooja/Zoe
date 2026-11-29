@@ -91,6 +91,9 @@ identity reused with different text), and `413 transcript_too_large`. Other
   row in the same transaction. Content-hash and revision checks stay server-side.
 - New admission: task/run linkage and claim fence; initial goal is delivered once.
 - Append/answer: stable entry identity and per-run delivery record. Initial/resume/rotation prompts mark included entries delivered.
+- While a runtime request is pending, ordinary additions may queue behind it;
+  they do not authorize or answer it. The Runner records a send checkpoint
+  before steering and a delivery receipt after acceptance.
 - Continue: new task identity plus durable prior-task relation/context and provenance.
 - Runner: claim/version/session fences and entry delivery checkpoints survive recovery/rotation.
 
@@ -116,6 +119,16 @@ identity reused with different text), and `413 transcript_too_large`. Other
   or modify a task, or send a reply.
 - New admission: rollback leaves no partial admission/link.
 - Append/answer: retry reconciles admission/delivery identity; stale questions cannot receive answers.
+- A successful OpenCode outcome can close unanswered requests only when the
+  Runner has read both request lists on the bound session after completion and
+  before cleanup. Failed reads retry; they do not establish absence. Close the
+  matching requests and finalize the task result in one transaction. A request
+  disappearing is not proof of answer delivery or permission approval. If an
+  answer was accepted but its delivery is unconfirmed, pause without replay.
+- On terminal runs, additions without a receipt are reported as not sent or
+  delivery unconfirmed, based on the send checkpoint, and are not automatically
+  replayed. Reject new additions with no execution path; never implicitly
+  admit another task or run.
 - Continue: missing/stale source facts re-evaluate selection; no text-based substitute admission.
 - Runner: preserve accepted inputs and uncertain external-effect handling on restart; no duplicate goal/addition replay.
 

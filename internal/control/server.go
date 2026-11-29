@@ -213,6 +213,7 @@ type Server struct {
 	commandPreflights  map[string]func(context.Context, contracts.Principal, contracts.CommandRequest) error
 	taskSources        map[string]TaskSourceAdmissionHandler
 	taskDispatchGuards map[string]TaskDispatchGuard
+	appendOutcome      AppendOutcomeHandler
 	public             *http.ServeMux
 	device             *http.ServeMux
 	runner             *http.ServeMux

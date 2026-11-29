@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ronigooja/Zoe/internal/modelclient"
 	"github.com/ronigooja/Zoe/internal/steward"
@@ -58,6 +59,17 @@ func TestUIExitsAndTaskDisplay(t *testing.T) {
 				}
 				if _, err := store.DB().Exec(`UPDATE tasks SET ui_display=?,status=?,result='previous result' WHERE id=?`, flag, status, target); err != nil {
 					t.Fatal(err)
+				}
+				switch status {
+				case "waiting", "awaiting_user":
+					seedHandoffQuestion(t, store, target, "display-question")
+					if _, err := store.DB().Exec(`UPDATE tasks SET status=? WHERE id=?`, status, target); err != nil {
+						t.Fatal(err)
+					}
+				case "active":
+					if _, err := store.DB().Exec(`INSERT INTO runs(id,task_id,attempt_id,status,fence,authorized_device_id,command_id,goal,profile_id,harness,runtime_route_id,model_route_id,role,started_at) VALUES('display-run',?,'display-attempt','active',1,'instance','cmd','goal','profile','opencode','runtime','model','worker',?)`, target, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+						t.Fatal(err)
+					}
 				}
 				mu.Lock()
 				choice = steward.Choice{Action: steward.ActionAppend, TaskID: &target}

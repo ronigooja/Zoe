@@ -332,6 +332,7 @@ type RunQuestionBinding struct {
 type EntryDelivery struct {
 	// Context is true only for an original question carried in a later run's prompt.
 	Context      bool   `json:"context,omitempty"`
+	Started      bool   `json:"started,omitempty"` // Append may be sent after this checkpoint; not a receipt.
 	QuestionID   string `json:"question_id,omitempty"`
 	ActionDigest string `json:"action_digest,omitempty"`
 	AttemptID    string `json:"attempt_id"`
@@ -556,4 +557,7 @@ type TerminationProof struct {
 	RuntimeContainerID string    `json:"runtime_container_id"`
 	VerifiedAt         time.Time `json:"verified_at"`
 	CleanupComplete    bool      `json:"cleanup_complete"`
+	// RuntimeRequestsDrained attests that both OpenCode request lists were
+	// successfully read and empty after success and before session cleanup.
+	RuntimeRequestsDrained bool `json:"runtime_requests_drained,omitempty"`
 }

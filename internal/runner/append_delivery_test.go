@@ -17,14 +17,23 @@ import (
 
 type appendControl struct {
 	controlFake
-	entries []contracts.RunEntry
-	failAck bool
+	entries   []contracts.RunEntry
+	failAck   bool
+	failStart bool
+	started   []contracts.EntryDelivery
 }
 
 func (c *appendControl) Control(context.Context, string) (contracts.RunControl, error) {
 	return contracts.RunControl{DesiredControl: "run", Entries: append([]contracts.RunEntry(nil), c.entries...)}, nil
 }
 func (c *appendControl) AcknowledgeEntry(_ context.Context, _ string, d contracts.EntryDelivery) error {
+	if d.Started {
+		if c.failStart {
+			return errors.New("start unavailable")
+		}
+		c.started = append(c.started, d)
+		return nil
+	}
 	if c.failAck {
 		c.failAck = false
 		return errors.New("lost acknowledgement")
@@ -98,6 +107,22 @@ func TestAppendDeliverySteerRetriesAndRestart(t *testing.T) {
 type appendRuntime struct {
 	*runtimeFake
 	delivered []contracts.RunEntry
+}
+
+func TestAppendDoesNotSendWhenStartRecordingFails(t *testing.T) {
+	c := &appendControl{entries: []contracts.RunEntry{{ID: "a", Content: "followup"}}, failStart: true}
+	r := &appendRuntime{runtimeFake: &runtimeFake{}}
+	e := &Engine{Control: c, Runtime: r}
+	claim := testClaim()
+	e.deliverEntries(context.Background(), claim, RuntimeBinding{SessionID: "session"}, c.entries)
+	if len(r.delivered) != 0 || len(c.entries) != 1 || len(c.started) != 0 {
+		t.Fatalf("delivered=%v entries=%v started=%v", r.delivered, c.entries, c.started)
+	}
+	c.failStart = false
+	e.deliverEntries(context.Background(), claim, RuntimeBinding{SessionID: "session"}, c.entries)
+	if len(r.delivered) != 1 || len(c.started) != 1 || c.started[0].AttemptID != claim.AttemptID || c.started[0].Fence != claim.Fence || c.started[0].EntryID != "a" || len(c.entries) != 0 {
+		t.Fatalf("delivered=%v entries=%v started=%v", r.delivered, c.entries, c.started)
+	}
 }
 
 func (r *appendRuntime) PromptEntry(_ context.Context, _ RuntimeBinding, e contracts.RunEntry) error {

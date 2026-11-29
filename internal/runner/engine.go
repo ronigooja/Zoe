@@ -498,10 +498,23 @@ func (e *Engine) monitor(ctx context.Context, claim contracts.JobClaim, b Runtim
 			}
 			return e.terminate(ctx, claim, b, "runtime_error", false)
 		}
+		// Pre-completion polls cannot establish that a request did not arrive
+		// concurrently with completion. Recheck both lists on this binding before
+		// publishing the result or interrupting the session.
+		drained := false
+		if pending, ok := e.Runtime.(PendingRequests); ok {
+			permissions, permissionErr := pending.PendingPermissions(ctx, b)
+			forms, formErr := pending.PendingForms(ctx, b)
+			if permissionErr != nil || formErr != nil || len(permissions) != 0 || len(forms) != 0 {
+				time.Sleep(e.interval())
+				continue
+			}
+			drained = true
+		}
 		if err := e.emitMessage(ctx, claim, "result", "runtime", "runtime result", m); err != nil {
 			return err
 		}
-		return e.terminate(ctx, claim, b, "completed", false)
+		return e.terminateWithDrainedRequests(ctx, claim, b, "completed", false, drained)
 	}
 }
 
@@ -532,6 +545,9 @@ func (e *Engine) deliverEntries(ctx context.Context, c contracts.JobClaim, b Run
 			}
 		}
 		if !found {
+			return true
+		}
+		if err := api.AcknowledgeEntry(ctx, c.RunID, contracts.EntryDelivery{AttemptID: c.AttemptID, Fence: c.Fence, EntryID: entry.ID, Started: true}); err != nil {
 			return true
 		}
 		observeModel(ctx, b.SessionID, "request", "entry:"+entry.ID, entry.Content)
@@ -995,6 +1011,10 @@ func (e *Engine) emitPending(ctx context.Context, c contracts.JobClaim, kind str
 }
 
 func (e *Engine) terminate(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, reason string, stopped bool) error {
+	return e.terminateWithDrainedRequests(ctx, c, b, reason, stopped, false)
+}
+
+func (e *Engine) terminateWithDrainedRequests(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, reason string, stopped, drained bool) error {
 	if bc, ok := e.Control.(runBudgetControl); ok {
 		_, _ = bc.SettleBudget(ctx, c.RunID, "runtime-initial-prompt", contracts.RunBudgetSettleRequest{AttemptID: c.AttemptID, Fence: c.Fence, SettlementID: "runtime-initial-prompt-settled", Outcome: "settled", Actual: contracts.RunBudgetUsage{ModelCalls: 1}})
 	}
@@ -1007,7 +1027,7 @@ func (e *Engine) terminate(ctx context.Context, c contracts.JobClaim, b RuntimeB
 	if stopped {
 		kind = "stop_confirmed"
 	}
-	proof := &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: b.SessionID, RuntimeContainerID: "", VerifiedAt: time.Now().UTC(), CleanupComplete: true}
+	proof := &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: b.SessionID, RuntimeContainerID: "", VerifiedAt: time.Now().UTC(), CleanupComplete: true, RuntimeRequestsDrained: drained}
 	return e.emit(ctx, c, kind, "runtime", reason, proof, nil)
 }
 

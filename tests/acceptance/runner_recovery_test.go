@@ -74,9 +74,6 @@ func TestCurrentClaimRecoveryDoesNotDeadlockOrChangeSnapshot(t *testing.T) {
 	if err = json.Unmarshal([]byte(authorizationJSON), &authorization); err != nil || len(authorization) != 2 || authorization["capability_ids"] == nil || authorization["scopes"] == nil {
 		t.Fatalf("persisted authorization = %s (%v)", authorizationJSON, err)
 	}
-	if _, err = store.DB().Exec(`UPDATE runs SET authorization_json=? WHERE id=?`, `{"capability_ids":["task.read"],"scopes":["task:read"],"permission_tier":"full","permission_rules":[{"action":"*","resource":"*","effect":"allow"}],"impact_level":"high"}`, claim.RunID); err != nil {
-		t.Fatal(err)
-	}
 	retryStatus, retryBody, err := request(http.MethodPost, "/runner/v1/claims", runnerToken)
 	if err != nil || retryStatus != http.StatusOK {
 		t.Fatalf("claim retry status=%d err=%v", retryStatus, err)

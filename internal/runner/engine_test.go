@@ -53,6 +53,8 @@ type runtimeFake struct {
 	contextWindow               int64
 	contextWindowErr            error
 	contextWindowCalls          int32
+	permissionPoll              func(RuntimeBinding) ([]opencode.PermissionRequest, error)
+	formPoll                    func(RuntimeBinding) ([]opencode.FormRequest, error)
 }
 
 func (f *runtimeFake) ContextWindow(context.Context, string) (int64, error) {
@@ -66,10 +68,16 @@ func (f *runtimeFake) ContextWindow(context.Context, string) (int64, error) {
 	return 20, nil
 }
 
-func (f *runtimeFake) PendingPermissions(context.Context, RuntimeBinding) ([]opencode.PermissionRequest, error) {
+func (f *runtimeFake) PendingPermissions(_ context.Context, b RuntimeBinding) ([]opencode.PermissionRequest, error) {
+	if f.permissionPoll != nil {
+		return f.permissionPoll(b)
+	}
 	return f.pendingPermissions, nil
 }
-func (f *runtimeFake) PendingForms(context.Context, RuntimeBinding) ([]opencode.FormRequest, error) {
+func (f *runtimeFake) PendingForms(_ context.Context, b RuntimeBinding) ([]opencode.FormRequest, error) {
+	if f.formPoll != nil {
+		return f.formPoll(b)
+	}
 	return f.pendingForms, nil
 }
 func (f *runtimeFake) ReplyForm(_ context.Context, _ RuntimeBinding, formID string, answer map[string]any) error {
@@ -264,7 +272,7 @@ func TestRuntimeProcessUsesHostSessionInterruptionProof(t *testing.T) {
 	}
 	last := c.observations[len(c.observations)-1]
 	bound := c.observations[1]
-	if last.TerminationProof == nil || last.TerminationProof.Method != "session_interrupted" || last.TerminationProof.Source != "runner_host_session" || last.TerminationProof.RuntimeSessionID != "session" || last.TerminationProof.RuntimeContainerID != "" {
+	if last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained || last.TerminationProof.Method != "session_interrupted" || last.TerminationProof.Source != "runner_host_session" || last.TerminationProof.RuntimeSessionID != "session" || last.TerminationProof.RuntimeContainerID != "" {
 		t.Fatalf("termination proof=%+v", last.TerminationProof)
 	}
 	if bound.RuntimeSessionID != "session" || bound.RuntimeContainerID != "" || len(bound.ExternalEffects) != 1 || bound.ExternalEffects[0].Kind != "runtime_create" || bound.ExternalEffects[0].Status != "created" {
@@ -272,6 +280,70 @@ func TestRuntimeProcessUsesHostSessionInterruptionProof(t *testing.T) {
 	}
 	if string(bound.Result) != `{"fresh_model_conversation":true}` {
 		t.Fatalf("fresh binding hint=%s", bound.Result)
+	}
+}
+
+func TestCompletionRetriesUnknownOrRacingRequests(t *testing.T) {
+	for _, scenario := range []string{"permission error", "form error", "permission arrives", "form arrives"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := &runtimeFake{done: true}
+			f.result.Info.Role = "assistant"
+			f.result.Info.Time.Completed = 1
+			f.result.Info.Finish = "stop"
+			c := &controlFake{}
+			permissionCalls, formCalls := 0, 0
+			check := func(b RuntimeBinding) {
+				if b.SessionID != "session" || f.terminates != 0 {
+					t.Fatalf("poll binding=%+v terminates=%d", b, f.terminates)
+				}
+				for _, o := range c.observations {
+					if o.Kind == "result" || o.Kind == "runtime_terminated" {
+						t.Fatalf("premature observation: %+v", o)
+					}
+				}
+			}
+			f.permissionPoll = func(b RuntimeBinding) ([]opencode.PermissionRequest, error) {
+				check(b)
+				permissionCalls++
+				if permissionCalls == 2 {
+					switch scenario {
+					case "permission error":
+						return nil, errors.New("unknown")
+					case "permission arrives":
+						return []opencode.PermissionRequest{{ID: "late"}}, nil
+					}
+				}
+				return nil, nil
+			}
+			f.formPoll = func(b RuntimeBinding) ([]opencode.FormRequest, error) {
+				check(b)
+				formCalls++
+				if formCalls == 2 {
+					switch scenario {
+					case "form error":
+						return nil, errors.New("unknown")
+					case "form arrives":
+						return []opencode.FormRequest{{ID: "late"}}, nil
+					}
+				}
+				return nil, nil
+			}
+			e := &Engine{Control: c, Runtime: f, Journal: openTestJournal(t), Routes: map[string]Route{"profile": {ProfileID: "profile", Harness: "opencode", IsolationPolicy: OpenCodeWorkspaceWritePolicy, Model: "model"}}, PollInterval: time.Millisecond}
+			if err := e.Process(context.Background(), testClaim()); err != nil {
+				t.Fatal(err)
+			}
+			if permissionCalls < 4 || formCalls < 4 || f.terminates != 1 {
+				t.Fatalf("polls=%d,%d terminates=%d", permissionCalls, formCalls, f.terminates)
+			}
+			counts := map[string]int{}
+			for _, o := range c.observations {
+				counts[o.Kind]++
+			}
+			last := c.observations[len(c.observations)-1]
+			if counts["result"] != 1 || counts["runtime_terminated"] != 1 || last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained {
+				t.Fatalf("observations=%+v", c.observations)
+			}
+		})
 	}
 }
 

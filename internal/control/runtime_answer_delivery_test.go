@@ -46,6 +46,7 @@ func TestProductionControlClientReadsAcceptedAnswerWithoutConsumingOnRead(t *tes
 	for _, query := range []string{
 		`UPDATE tasks SET interaction_run_id='answer-run',interaction_action_digest='answer-digest' WHERE id='answer-task'`,
 		`INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) VALUES('answer-entry','answer-task','user_message','blue','device','2026-11-16T00:00:00Z')`,
+		`INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) VALUES('queued-update','answer-task','user_message','keep the scope','device','2026-11-16T00:00:01Z')`,
 		`INSERT INTO task_question_answers(entry_id,task_id,question_id) VALUES('answer-entry','answer-task','answer-action')`,
 	} {
 		if _, err := store.DB().ExecContext(ctx, query); err != nil {
@@ -121,6 +122,10 @@ func TestProductionControlClientReadsAcceptedAnswerWithoutConsumingOnRead(t *tes
 	}
 	if err := store.DB().QueryRow(`SELECT authorization_used FROM pending_runtime_actions WHERE id='answer-action'`).Scan(&used); err != nil || used != 1 {
 		t.Fatalf("used=%d err=%v", used, err)
+	}
+	control, err := client.Control(ctx, "answer-run")
+	if err != nil || len(control.Entries) != 1 || control.Entries[0].ID != "queued-update" {
+		t.Fatalf("queued addition did not become deliverable after answer: %+v err=%v", control.Entries, err)
 	}
 	if err := client.Observe(ctx, "answer-run", contracts.RunnerObservation{ObservationID: "answer-uncertain", RunID: "answer-run", AttemptID: "answer-attempt", Fence: 8, Kind: "effect_unknown", Result: json.RawMessage(`{"reason":"answer_delivery_uncertain","entry_id":"answer-entry"}`)}); err != nil {
 		t.Fatal(err)

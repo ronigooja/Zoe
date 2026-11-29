@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
 	"testing"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestRuntimeResultCompletion(t *testing.T) {
-	for _, scenario := range []string{"normal", "worker_question", "permission_requested", "failure", "stop", "rollback"} {
+	for _, scenario := range []string{"normal", "worker_question", "permission_requested", "drained_question", "drained_permission", "drained_answer_race", "failure", "stop", "rollback"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, closeStore := budgetTestServer(t, contracts.RunBudgetSnapshot{})
 			defer closeStore()
@@ -28,6 +29,10 @@ func TestRuntimeResultCompletion(t *testing.T) {
 				obs := contracts.RunnerObservation{ObservationID: kind, RunID: "budget-run", AttemptID: "budget-attempt", Fence: 91, Kind: kind, Result: result, RuntimeSessionID: "session"}
 				if kind == "runtime_terminated" {
 					obs.TerminationProof = &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: "session", CleanupComplete: true, VerifiedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+					if scenario == "drained_question" || scenario == "drained_permission" || scenario == "drained_answer_race" {
+						obs.Error = "completed"
+						obs.TerminationProof.RuntimeRequestsDrained = true
+					}
 				}
 				body, _ := json.Marshal(obs)
 				req := httptest.NewRequest("POST", "/runner/v1/runs/budget-run/observations", bytes.NewReader(body))
@@ -49,9 +54,32 @@ func TestRuntimeResultCompletion(t *testing.T) {
 			switch scenario {
 			case "worker_question", "permission_requested":
 				check(observe(scenario, json.RawMessage(`{"request_id":"pending","question":"Which one?","action":"edit"}`)))
-				wantTask, wantRun, wantInteraction = "awaiting_user", "active", "awaiting_message"
+				wantTask, wantRun, wantInteraction = "awaiting_user", "stopped", "awaiting_message"
 				if scenario == "permission_requested" {
 					wantInteraction = "explicit_confirmation"
+				}
+			case "drained_answer_race":
+				check(observe("worker_question", json.RawMessage(`{"request_id":"pending","question":"Which one?"}`)))
+				exec(`UPDATE pending_runtime_actions SET decision='answer' WHERE request_id='pending'; UPDATE tasks SET interaction_state='none'`)
+				wantTask, wantRun = "paused", "stopped"
+			case "drained_question", "drained_permission":
+				kind := "worker_question"
+				if scenario == "drained_permission" {
+					kind = "permission_requested"
+				}
+				check(observe(kind, json.RawMessage(`{"request_id":"pending","question":"Which one?","action":"edit"}`)))
+				exec(`INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'not-sent',id,'user_message','one',created_by_device_id,created_at FROM tasks;
+INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'unconfirmed',id,'user_message','two',created_by_device_id,created_at FROM tasks;
+INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'delivered',id,'user_message','three',created_by_device_id,created_at FROM tasks;
+INSERT INTO run_append_outcomes(run_id,entry_id,status) VALUES('budget-run','unconfirmed','started'),('budget-run','delivered','started');
+INSERT INTO run_entry_deliveries(run_id,entry_id,delivered_at) VALUES('budget-run','delivered','2026-01-01T00:00:00Z');`)
+				if err := s.RegisterAppendOutcomeHandler(func(_ context.Context, _ *sql.Tx, id, outcome string, _ time.Time) error {
+					if map[string]string{"not-sent": "not_sent", "unconfirmed": "unconfirmed"}[id] != outcome {
+						t.Fatalf("unexpected append outcome: %s %s", id, outcome)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
 				}
 			case "failure":
 				check(observe("failure", json.RawMessage(`{"assistant_output":"Partial."}`)))
@@ -87,8 +115,25 @@ func TestRuntimeResultCompletion(t *testing.T) {
 			if err := s.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='task.result_decided'`).Scan(&decisions); err != nil {
 				t.Fatal(err)
 			}
-			if (scenario == "normal" && decisions != 1) || (scenario != "normal" && decisions != 0) {
+			if (task == "complete" && decisions != 1) || (task != "complete" && decisions != 0) {
 				t.Fatalf("decisions=%d", decisions)
+			}
+			if scenario == "drained_question" || scenario == "drained_permission" {
+				var decision, result string
+				if err := s.store.DB().QueryRow(`SELECT a.decision,t.result FROM pending_runtime_actions a JOIN tasks t ON t.id=a.task_id WHERE a.request_id='pending'`).Scan(&decision, &result); err != nil || decision != "runtime_closed" || result != "Done." {
+					t.Fatalf("closed request=%q result=%q err=%v", decision, result, err)
+				}
+				var outcomes int
+				if err := s.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='task.append_not_delivered'`).Scan(&outcomes); err != nil || outcomes != 2 {
+					t.Fatalf("append outcomes=%d err=%v", outcomes, err)
+				}
+			}
+			if scenario == "drained_answer_race" {
+				var decision string
+				var used bool
+				if err := s.store.DB().QueryRow(`SELECT decision,authorization_used FROM pending_runtime_actions WHERE request_id='pending'`).Scan(&decision, &used); err != nil || decision != "answer" || used {
+					t.Fatalf("accepted response decision=%q used=%t err=%v", decision, used, err)
+				}
 			}
 			var messages int
 			if err := s.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='task.assistant_message'`).Scan(&messages); err != nil || messages != 1 {

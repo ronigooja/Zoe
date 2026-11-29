@@ -355,6 +355,9 @@ func (c *Client) PendingPermissions(ctx context.Context, id string) ([]Permissio
 		Data []PermissionRequest `json:"data"`
 	}
 	_, err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(id)+"/permission", nil, &out)
+	if err == nil && out.Data == nil {
+		err = errors.New("OpenCode permission response did not contain a request list")
+	}
 	return out.Data, err
 }
 func (c *Client) ReplyPermission(ctx context.Context, sessionID, requestID string, decision PermissionDecision, message string) error {
@@ -370,6 +373,9 @@ func (c *Client) PendingForms(ctx context.Context, id string) ([]FormRequest, er
 		Data []FormRequest `json:"data"`
 	}
 	_, err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(id)+"/form", nil, &out)
+	if err == nil && out.Data == nil {
+		err = errors.New("OpenCode form response did not contain a request list")
+	}
 	return out.Data, err
 }
 func (c *Client) ReplyForm(ctx context.Context, sessionID, formID string, answer map[string]any) error {

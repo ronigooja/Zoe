@@ -23,6 +23,20 @@ func (s *Service) heldReplyTx(ctx context.Context, tx *sql.Tx, cmd control.Comma
 	return s.markHandledTx(ctx, tx, cmd, p)
 }
 
+const appendUnavailableSpeech = "The update was not applied: this task has no run that can receive it."
+
+func (s *Service) queueAppendOutcomeTx(ctx context.Context, tx *sql.Tx, entryID, outcome string, at time.Time) error {
+	text := "The task ended before your saved update was sent to the worker."
+	if outcome == "unconfirmed" {
+		text = "The task ended before delivery of your saved update could be confirmed."
+	}
+	stamp := at.UTC().Format(time.RFC3339Nano)
+	_, err := tx.ExecContext(ctx, `INSERT INTO voice_fast_replies(id,session_id,generation,turn_id,text,intent_kind,status,next_attempt_at,created_at,updated_at)
+SELECT ?,i.session_id,i.generation,i.turn_id,?,'task_control','pending',?,?,? FROM voice_task_inputs i WHERE i.entry_id=? AND i.question_id IS NULL
+ON CONFLICT(session_id,generation,turn_id) DO NOTHING`, uuid.NewString(), text, stamp, stamp, stamp, entryID)
+	return err
+}
+
 // stopStateReplyTx applies after the normal stop path and reads its persisted outcome.
 func (s *Service) stopStateReplyTx(ctx context.Context, tx *sql.Tx, cmd control.CommandContext, p delegationIdentity, id string) error {
 	var status string

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
@@ -14,7 +15,7 @@ import (
 
 // orderedRunEntries uses the same instant + id ordering as task entry pagination.
 func orderedRunEntries(ctx context.Context, tx *sql.Tx, runID string, undelivered bool) ([]contracts.RunEntry, error) {
-	query := `SELECT e.id,e.content,e.created_at,a.id,a.run_id,a.request_id,a.action_digest,a.question FROM task_entries e JOIN runs r ON r.task_id=e.task_id LEFT JOIN task_question_answers b ON b.entry_id=e.id AND b.task_id=e.task_id LEFT JOIN pending_runtime_actions a ON a.id=b.question_id AND a.task_id=b.task_id WHERE r.id=? AND e.kind='user_message' AND NOT EXISTS (SELECT 1 FROM events v WHERE v.aggregate_id=e.task_id AND v.event_type='task.entry_appended' AND v.aggregate_version=1 AND json_extract(v.payload,'$.payload.entry.id')=e.id)`
+	query := `SELECT e.id,e.content,e.created_at,a.id,a.run_id,a.request_id,a.action_digest,a.question FROM task_entries e JOIN runs r ON r.task_id=e.task_id LEFT JOIN task_question_answers b ON b.entry_id=e.id AND b.task_id=e.task_id LEFT JOIN pending_runtime_actions a ON a.id=b.question_id AND a.task_id=b.task_id WHERE r.id=? AND e.kind='user_message' AND NOT EXISTS (SELECT 1 FROM run_append_outcomes o WHERE o.entry_id=e.id AND o.status IN ('not_sent','unconfirmed')) AND NOT EXISTS (SELECT 1 FROM events v WHERE v.aggregate_id=e.task_id AND v.event_type='task.entry_appended' AND v.aggregate_version=1 AND json_extract(v.payload,'$.payload.entry.id')=e.id)`
 	if undelivered {
 		query += ` AND NOT EXISTS (SELECT 1 FROM run_entry_deliveries d WHERE d.run_id=r.id AND d.entry_id=e.id)`
 	}
@@ -81,6 +82,57 @@ func markRunEntries(ctx context.Context, tx *sql.Tx, runID, kind string, entries
 	return nil
 }
 
+// AppendOutcomeHandler queues feature-owned feedback in the terminal transaction.
+type AppendOutcomeHandler func(ctx context.Context, tx *sql.Tx, entryID, outcome string, at time.Time) error
+
+func (s *Server) RegisterAppendOutcomeHandler(handler AppendOutcomeHandler) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sealed || handler == nil || s.appendOutcome != nil {
+		return errors.New("append outcome handler requires an unsealed server and one registration")
+	}
+	s.appendOutcome = handler
+	return nil
+}
+
+func (s *Server) closeRunAppends(ctx context.Context, tx *sql.Tx, runID, taskID string, version int64, at time.Time) error {
+	entries, err := orderedRunEntries(ctx, tx, runID, true)
+	if err != nil {
+		return err
+	}
+	var owner string
+	if err := tx.QueryRowContext(ctx, `SELECT owner_subject_id FROM tasks WHERE id=?`, taskID).Scan(&owner); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	handler := s.appendOutcome
+	s.mu.RUnlock()
+	for _, e := range entries {
+		if e.Question != nil {
+			continue
+		}
+		var outcome string
+		err := tx.QueryRowContext(ctx, `INSERT INTO run_append_outcomes(run_id,entry_id,status)
+SELECT ?,?,'not_sent' WHERE NOT EXISTS(SELECT 1 FROM run_entry_deliveries WHERE entry_id=?)
+ON CONFLICT(run_id,entry_id) DO UPDATE SET status='unconfirmed' WHERE status='started' RETURNING status`, runID, e.ID, e.ID).Scan(&outcome)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := appendEventTx(ctx, tx, contracts.Event{Type: "task.append_not_delivered", OccurredAt: at, SubjectID: owner, AggregateType: "task", AggregateID: taskID, AggregateVersion: version, Payload: raw(map[string]string{"task_id": taskID, "run_id": runID, "entry_id": e.ID, "status": outcome})}); err != nil {
+			return err
+		}
+		if handler != nil {
+			if err := handler(ctx, tx, e.ID, outcome, at); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleEntryDelivery(w http.ResponseWriter, r *http.Request) {
 	p, ok := RunnerPrincipalFromContext(r.Context())
 	if !ok || !HasRunnerScope(p, "runner:control:read") {
@@ -118,6 +170,27 @@ func (s *Server) handleEntryDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, e := range entries {
 		if e.ID == in.EntryID {
+			if in.Started {
+				var ready bool
+				err = tx.QueryRowContext(r.Context(), `SELECT t.status='active' AND t.interaction_state='none' FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=?`, r.PathValue("run_id")).Scan(&ready)
+				if err != nil {
+					writeError(w, err)
+					return
+				}
+				if e.Question != nil || !ready {
+					writeError(w, apiError(409, "append_unavailable", "the run is not accepting additions", nil))
+					return
+				}
+				if _, err = tx.ExecContext(r.Context(), `INSERT OR IGNORE INTO run_append_outcomes(run_id,entry_id,status) VALUES(?,?,'started')`, r.PathValue("run_id"), e.ID); err == nil {
+					err = tx.Commit()
+				}
+				if err != nil {
+					writeError(w, err)
+					return
+				}
+				w.WriteHeader(204)
+				return
+			}
 			if e.Question != nil {
 				contextReceipt := in.Context && e.Question.RunID != r.PathValue("run_id")
 				if in.QuestionID != e.Question.QuestionID || in.ActionDigest != e.Question.ActionDigest || (!contextReceipt && e.Question.RunID != r.PathValue("run_id")) || (in.Context && !contextReceipt) {
@@ -148,6 +221,12 @@ func (s *Server) handleEntryDelivery(w http.ResponseWriter, r *http.Request) {
 					writeError(w, err)
 					return
 				}
+				if !contextReceipt {
+					if _, err = tx.ExecContext(r.Context(), `UPDATE tasks SET status='active',version=version+1,updated_at=?,interaction_run_id='',interaction_action_digest='',interaction_expires_at=NULL,interaction_expected_version=0,interaction_expired_kind='' WHERE id=(SELECT task_id FROM runs WHERE id=?) AND status IN ('waiting','awaiting_user') AND interaction_state='none' AND interaction_run_id=? AND interaction_action_digest=?`, time.Now().UTC().Format(time.RFC3339Nano), r.PathValue("run_id"), e.Question.RunID, e.Question.ActionDigest); err != nil {
+						writeError(w, err)
+						return
+					}
+				}
 			} else if in.QuestionID != "" || in.ActionDigest != "" || in.Context {
 				writeError(w, apiError(409, "question_binding_conflict", "addition has no question binding", nil))
 				return
@@ -167,5 +246,5 @@ func (s *Server) handleEntryDelivery(w http.ResponseWriter, r *http.Request) {
 }
 
 func validEntryReceipt(in contracts.EntryDelivery) bool {
-	return len(in.AttemptID) > 0 && len(in.AttemptID) <= 128 && len(in.EntryID) > 0 && len(in.EntryID) <= 128 && len(in.QuestionID) <= 128 && len(in.ActionDigest) <= 64 && in.Fence > 0 && ((in.QuestionID == "") == (in.ActionDigest == ""))
+	return len(in.AttemptID) > 0 && len(in.AttemptID) <= 128 && len(in.EntryID) > 0 && len(in.EntryID) <= 128 && len(in.QuestionID) <= 128 && len(in.ActionDigest) <= 64 && in.Fence > 0 && ((in.QuestionID == "") == (in.ActionDigest == "")) && (!in.Started || (!in.Context && in.QuestionID == ""))
 }

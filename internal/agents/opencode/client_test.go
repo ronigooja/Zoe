@@ -369,3 +369,34 @@ func TestFormReplyUsesV2SessionFormEndpoint(t *testing.T) {
 		t.Fatalf("body=%v", got)
 	}
 }
+
+func TestPendingRuntimeListsRequireAnExplicitArray(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		body string
+		good bool
+	}{
+		{"empty list", `{"data":[]}`, true},
+		{"missing list", `{}`, false},
+		{"null list", `{"data":null}`, false},
+		{"no content", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.body == "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer s.Close()
+			c, _ := New(Config{BaseURL: s.URL, Password: "p"})
+			if _, err := c.PendingPermissions(t.Context(), "s"); (err == nil) != test.good {
+				t.Fatalf("permission list error = %v", err)
+			}
+			if _, err := c.PendingForms(t.Context(), "s"); (err == nil) != test.good {
+				t.Fatalf("form list error = %v", err)
+			}
+		})
+	}
+}

@@ -178,6 +178,9 @@ func (s *Service) applyDelegationOutcomeTx(ctx context.Context, tx *sql.Tx, cmd 
 			return s.redisplayTaskTx(ctx, tx, cmd, p, stewardTaskID, true)
 		}
 		if stewardAction == string(steward.ActionAppend) || stewardAction == string(steward.ActionAnswer) {
+			if prior != nil && !liveTaskStatus(prior.Status) && stewardAction == string(steward.ActionAppend) {
+				return contracts.CommandResult{ResourceType: "voice_turn", ResourceID: p.TurnID}, nil, s.heldReplyTx(ctx, tx, cmd, p, appendUnavailableSpeech)
+			}
 			if prior == nil || !liveTaskStatus(prior.Status) {
 				return contracts.CommandResult{}, nil, staleSelection("task_not_live", turnID)
 			}
@@ -187,8 +190,13 @@ func (s *Service) applyDelegationOutcomeTx(ctx context.Context, tx *sql.Tx, cmd 
 			}
 			r, events, err := server.AppendTaskInputTx(ctx, tx, cmd, stewardTaskID, input)
 			var conflict *control.APIError
-			if errors.As(err, &conflict) && conflict.Code == "question_stale" {
-				return r, nil, staleSelection("question_unavailable", turnID)
+			if errors.As(err, &conflict) {
+				switch conflict.Code {
+				case "question_stale":
+					return r, nil, staleSelection("question_unavailable", turnID)
+				case "append_unavailable":
+					return contracts.CommandResult{ResourceType: "voice_turn", ResourceID: p.TurnID}, nil, s.heldReplyTx(ctx, tx, cmd, p, appendUnavailableSpeech)
+				}
 			}
 			if err == nil {
 				entryID := appendedEntryID(events)
