@@ -493,7 +493,7 @@ private struct ModelMonitorEventRow: View {
     let componentLabel: String
     let kindLabel: String
     @State private var expanded = false
-    @State private var openSections: Set<Int> = []
+    @State private var showingInitialContext = false
     @State private var copied = false
     @State private var copyReset: Task<Void, Never>?
 
@@ -547,6 +547,9 @@ private struct ModelMonitorEventRow: View {
         .padding(8)
         .frame(maxWidth: placement == .fullWidth ? .infinity : nil, alignment: .leading)
         .background(background, in: RoundedRectangle(cornerRadius: 8))
+        .sheet(isPresented: $showingInitialContext) {
+            InitialContextSheet(event: event)
+        }
         .onDisappear {
             copyReset?.cancel()
             copyReset = nil
@@ -584,8 +587,15 @@ private struct ModelMonitorEventRow: View {
 
     @ViewBuilder private var payload: some View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
-        if let sections = event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) {
-            requestPayload(sections)
+        if event.hasInitialContext {
+            HStack(spacing: 12) {
+                Button(uiText("Initial context")) { showingInitialContext = true }
+                Button(copied ? uiText("Copied") : uiText("Copy")) {
+                    if let full = event.formattedPayload { copyPayload(full) }
+                }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
         } else if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
@@ -603,59 +613,6 @@ private struct ModelMonitorEventRow: View {
             }
             .buttonStyle(.link)
             .font(.caption)
-        }
-    }
-
-    private func requestPayload(_ sections: [ModelMonitorRequestSection]) -> some View {
-        let allOpen = sections.allSatisfy { openSections.contains($0.id) }
-        return VStack(alignment: .leading, spacing: 6) {
-            ForEach(sections) { section in
-                requestSection(section)
-            }
-            HStack(spacing: 12) {
-                Button(allOpen ? uiText("Collapse all") : uiText("Expand all")) {
-                    openSections = allOpen ? [] : Set(sections.map(\.id))
-                }
-                Button(copied ? uiText("Copied") : uiText("Copy")) {
-                    if let full = event.formattedPayload { copyPayload(full) }
-                }
-            }
-            .buttonStyle(.link)
-            .font(.caption)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func requestSection(_ section: ModelMonitorRequestSection) -> some View {
-        let open = openSections.contains(section.id)
-        return VStack(alignment: .leading, spacing: 2) {
-            Button {
-                if open { openSections.remove(section.id) } else { openSections.insert(section.id) }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right")
-                    Text(requestSectionTitle(section))
-                }
-                .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(open ? .isSelected : [])
-            if open {
-                Text(section.body)
-                    .font(.caption.monospaced()).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    private func requestSectionTitle(_ section: ModelMonitorRequestSection) -> String {
-        switch section.kind {
-        case let .message(_, complete):
-            complete ? section.title : uiFormat("%@ (incomplete)", section.title)
-        case .unindexed:
-            uiText("Unindexed text")
-        case .field:
-            section.title
         }
     }
 
@@ -682,6 +639,152 @@ private struct ModelMonitorEventRow: View {
         case .response: Color.secondary.opacity(0.12)
         case .error: Color.red.opacity(0.12)
         case .toolCall, .toolResult: Color.primary.opacity(0.05)
+        }
+    }
+}
+
+private struct InitialContextSheet: View {
+    private struct SectionKey: Hashable {
+        let group: Int
+        let child: Int?
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var sections: [ModelMonitorRequestSection]
+    @State private var opened: Set<SectionKey> = []
+
+    init(event: ModelMonitorEvent) {
+        _sections = State(initialValue: event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) ?? [])
+    }
+
+    var body: some View {
+        let keys = allKeys
+        let allOpen = !keys.isEmpty && keys.allSatisfy { opened.contains($0) }
+        VStack(alignment: .leading, spacing: 10) {
+            Text(uiText("Initial context")).font(.headline)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(sections) { section in
+                        group(section)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 8)
+            }
+            HStack(spacing: 12) {
+                if !keys.isEmpty {
+                    Button(allOpen ? uiText("Collapse all") : uiText("Expand all")) {
+                        opened = allOpen ? [] : Set(keys)
+                    }
+                }
+                Spacer()
+                Button(uiText("Done")) { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .font(.callout)
+        }
+        .padding(16)
+        .frame(minWidth: 480, idealWidth: 640, maxWidth: 800, minHeight: 320, idealHeight: 520, maxHeight: 700)
+    }
+
+    private var allKeys: [SectionKey] {
+        sections.flatMap { section in
+            [SectionKey(group: section.id, child: nil)] + section.children.map { SectionKey(group: section.id, child: $0.id) }
+        }
+    }
+
+    @ViewBuilder private func group(_ section: ModelMonitorRequestSection) -> some View {
+        let key = SectionKey(group: section.id, child: nil)
+        VStack(alignment: .leading, spacing: 4) {
+            disclosure(key, title: title(section, nested: false), detail: sizeLabel(section), indent: 0)
+            if opened.contains(key) {
+                if section.children.isEmpty {
+                    bodyText(section.body).padding(.leading, 16)
+                } else {
+                    ForEach(section.children) { child in
+                        nested(child, group: section.id)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func nested(_ child: ModelMonitorRequestSection, group: Int) -> some View {
+        let key = SectionKey(group: group, child: child.id)
+        VStack(alignment: .leading, spacing: 4) {
+            disclosure(key, title: title(child, nested: true), detail: sizeLabel(child), indent: 16)
+            if opened.contains(key) {
+                bodyText(child.body).padding(.leading, 32)
+            }
+        }
+    }
+
+    private func disclosure(_ key: SectionKey, title: String, detail: String, indent: CGFloat) -> some View {
+        let open = opened.contains(key)
+        return Button {
+            if open { opened.remove(key) } else { opened.insert(key) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .frame(width: 10)
+                Text(title).font(.caption.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, indent)
+        .accessibilityAddTraits(open ? .isSelected : [])
+    }
+
+    private func bodyText(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.monospaced()).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sizeLabel(_ section: ModelMonitorRequestSection) -> String {
+        let bytes = ByteCountFormatter.string(fromByteCount: Int64(section.byteCount), countStyle: .file)
+        guard !section.children.isEmpty else { return bytes }
+        let count = section.children.count
+        let items = count == 1 ? uiText("1 item") : uiFormat("%d items", count)
+        return "\(items) · \(bytes)"
+    }
+
+    private func title(_ section: ModelMonitorRequestSection, nested: Bool) -> String {
+        switch section.kind {
+        case let .message(role, complete):
+            let label = roleLabel(role)
+            return complete ? label : uiFormat("%@ (incomplete)", label)
+        case .unindexed:
+            return uiText("Unindexed text")
+        case let .field(key):
+            return nested ? key : fieldLabel(key)
+        }
+    }
+
+    private func roleLabel(_ role: String) -> String {
+        switch role {
+        case "system": uiText("System")
+        case "developer": uiText("Developer")
+        case "user": uiText("User")
+        case "assistant": uiText("Assistant")
+        case "tool": uiText("Tool")
+        case "function": uiText("Function")
+        case "tool_call": uiText("Tool call")
+        case "tool_result": uiText("Tool result")
+        default: role
+        }
+    }
+
+    private func fieldLabel(_ key: String) -> String {
+        switch key {
+        case "instructions": uiText("Instructions")
+        case "tools": uiText("Tools")
+        case "tool_changes": uiText("Tool changes")
+        case "options": uiText("Options")
+        default: key
         }
     }
 }
