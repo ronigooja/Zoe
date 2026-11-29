@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import plugin, { clean, readResponse, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
+import plugin, { clean, readResponse, requestAttachments, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
 
 test("uses the actual request text in order without protocol fields", () => {
   const text = requestText({
@@ -87,8 +87,8 @@ test("derives ordered blocks only from the actual request", () => {
     ])
   }
   const image = requestCapture({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] })
-  assert.equal(image.text, "user:\n[non-text attachment]")
-  assert.equal(image.incomplete, false)
+  assert.equal(image.text, "[Image attachment]")
+  assert.equal(image.incomplete, true)
   assert.equal(indexed({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] }).spans, undefined)
 })
 
@@ -97,6 +97,47 @@ function indexed(body, secrets = [], sparse = false) {
   const text = clean(capture.text, secrets)
   return { text, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, secrets, sparse) }
 }
+
+test("captures ordered attachments with redacted UTF-8 offsets and safe metadata", () => {
+  const capture = requestCapture({ contents: [{ role: "user", parts: [
+    { text: "你 fixture-secret [Image attachment]" },
+    { inlineData: { mimeType: "image/png", data: "YWJj" } },
+    { text: "after" }, { fileData: { mimeType: "audio/wav", fileUri: "https://example.invalid/a" } },
+    { inlineData: { mimeType: "image/png", data: "not-base64" } },
+  ] }] })
+  const secrets = ["fixture-secret"]
+  const text = clean(capture.text, secrets)
+  const attachments = requestAttachments(capture.blocks, text, secrets)
+  assert.equal(capture.incomplete, true)
+  assert.equal(attachments.length, 2)
+  assert.deepEqual(attachments.map(({ start, end }) => Buffer.from(text).subarray(start, end).toString()), ["[Image attachment]", "[Audio attachment]"])
+  assert.equal(attachments[0].data, "YWJj")
+  assert.equal(attachments[1].reference, "https://example.invalid/a")
+  assert.equal(requestSpans(capture.blocks, text, secrets, true).length, 2)
+})
+
+test("captures provider tool blocks and does not expose opaque reasoning", () => {
+  const capture = requestCapture({ messages: [{ role: "assistant", content: [
+    { type: "text", text: "before" }, { type: "thinking", thinking: "private reasoning" },
+    { type: "tool_use", name: "lookup", input: { q: "x" } },
+    { type: "tool_result", content: [{ type: "text", text: "result" }] },
+  ] }] })
+  assert.equal(capture.incomplete, true)
+  assert.equal(capture.text, 'assistant:\nbefore\n\n[Request carries reasoning state]\n\nTool call:\nlookup\n{"q":"x"}\n\nTool result:\nresult')
+  assert.doesNotMatch(capture.text, /private reasoning/)
+})
+
+test("captures Google Interactions steps in their sent order", () => {
+  const capture = requestCapture({ system_instruction: "System", input: [
+    { type: "user_input", content: [{ type: "text", text: "你好" }, { type: "audio", mime_type: "audio/wav", data: "AAEC" }] },
+    { type: "thought", signature: "private fixture" },
+    { type: "function_call", name: "look", arguments: { id: 1 } },
+    { type: "function_result", result: { found: true } },
+    { type: "model_output", content: [{ type: "text", text: "answer" }] },
+  ] })
+  assert.equal(capture.text, 'system:\nSystem\n\nuser:\n你好\n\n[Audio attachment]\n\n[Request carries reasoning state]\n\nTool call:\nlook\n{"id":1}\n\nTool result:\n{"found":true}\n\nassistant:\nanswer')
+  assert.deepEqual(requestAttachments(capture.blocks, capture.text, []).map(({ kind, data }) => [kind, data]), [["audio", "AAEC"]])
+})
 
 test("captures provider system channels without inventing unsupported content", () => {
   const messages = [{ role: "user", content: "質問" }]
@@ -112,8 +153,8 @@ test("captures provider system channels without inventing unsupported content", 
       [["system", Array.isArray(body.system) ? "始\n🙂" : "始🙂"], ["user", "質問"]])
   }
   const gemini = indexed({ systemInstruction: { parts: [{ text: "始🙂 fixture-secret" }, { text: "終" }] }, contents: [{ role: "user", parts: [{ text: "unknown" }] }] }, ["fixture-secret"], true)
-  assert.equal(gemini.incomplete, true)
-  assert.equal(gemini.text, "system:\n始🙂 [redacted]\n終\n\n[Model content unavailable]")
+  assert.equal(gemini.incomplete, false)
+  assert.equal(gemini.text, "system:\n始🙂 [redacted]\n終\n\nuser:\nunknown")
   assert.equal(Buffer.from(gemini.text).subarray(gemini.spans[0].start, gemini.spans[0].end).toString(), "始🙂 [redacted]\n終")
   const noRemainder = indexed({ system: "only" }, [], true)
   assert.equal(noRemainder.incomplete, true)
@@ -184,16 +225,16 @@ test("indexes complete tools after unverified blocks only with sparse support", 
   assert.equal(indexed({ input: body.input.slice(1) }, ['{"partial":\n\nTool result:'], true).spans, undefined)
 })
 
-test("attachment placeholders prevent indexing the block without implying incomplete capture", () => {
+test("attachment placeholders separate verified text spans", () => {
   const body = { input: [
     { type: "function_call_output", output: [{ type: "text", text: '{"literal":true}' }, { type: "input_file", file_id: "opaque" }] },
     { type: "function_call_output", output: '{"later":true}' },
   ] }
   const result = indexed(body, [], true)
   assert.equal(result.incomplete, false)
-  assert.equal(result.text, 'Tool result:\n{"literal":true}\n[non-text attachment]\n\nTool result:\n{"later":true}')
-  assert.deepEqual(result.spans, [{ role: "tool_result", start: result.text.indexOf('{"later":true}'), end: result.text.length, complete: true }])
-  assert.equal(indexed(body).spans, undefined)
+  assert.equal(result.text, 'Tool result:\n{"literal":true}\n\n[File attachment]\n\nTool result:\n{"later":true}')
+  assert.deepEqual(result.spans.map(span => Buffer.from(result.text).subarray(span.start, span.end).toString()), ['{"literal":true}', '{"later":true}'])
+  assert.equal(indexed(body).spans.length, 1)
 })
 
 test("native reasoning carriers do not mask complete adjacent tool blocks", () => {
@@ -214,9 +255,9 @@ test("native reasoning carriers do not mask complete adjacent tool blocks", () =
       { type: "function_call_output", call_id: "call_1", output: result },
     ] },
   ]) {
-    const value = indexed(body)
+    const value = indexed(body, [], true)
     const bytes = new TextEncoder().encode(value.text)
-    assert.equal(value.incomplete, false)
+    assert.equal(value.incomplete, true)
     assert.doesNotMatch(value.text, /fixture-|call_1|rs_1/)
     assert.deepEqual(value.spans.map(({ role, start, end, complete }) => [role, new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end)), complete]), [
       ["user", "你好", true], ["tool_call", "read\n" + args, true], [body.messages ? "tool" : "tool_result", result, true],
@@ -466,12 +507,10 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     const bySession = sessionID => sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
     const labels = sessionID => bySession(sessionID).context_sources?.map(({ source }) => source)
     assert.equal(sourceEvents.filter(input => input.context_sources).length, 11)
-    for (const sessionID of ["anthropic-wire", "snake-wire"]) {
+    for (const sessionID of ["anthropic-wire", "snake-wire", "gemini-wire"]) {
       assert.deepEqual(labels(sessionID), ["agent system", "model identity", "instructions", "plugin"])
     }
-    const geminiSource = sourceEvents.find(value => value.text.endsWith("[Model content unavailable]") && value.context_sources)
-    assert.equal(geminiSource.incomplete, true)
-    assert.deepEqual(geminiSource.context_sources.map(({ source }) => source), ["agent system", "model identity", "instructions", "plugin"])
+    assert.notEqual(bySession("gemini-wire").incomplete, true)
     for (const sessionID of ["conflicting-wire", "provider-redacted", "provider-reference"]) assert.equal(labels(sessionID), undefined)
     for (const sessionID of ["different-wire", "duplicate-wire"]) {
       assert.deepEqual(labels(sessionID), ["agent system", "model identity", "plugin"])

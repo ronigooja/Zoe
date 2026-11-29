@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 const encoder = new TextEncoder()
 const roles = new Set(["system", "developer", "user", "assistant", "tool", "function"])
 const attachmentTypes = new Set(["image", "image_url", "input_image", "input_file", "file", "input_audio"])
+const requestAttachmentTypes = new Set([...attachmentTypes, "audio", "document", "video", "output_image", "output_audio"])
 const generationKeys = ["temperature", "top_p", "top_k", "min_p", "typical_p", "top_a", "max_tokens",
   "max_completion_tokens", "max_output_tokens", "max_tokens_to_sample", "min_tokens", "n", "seed", "stop", "stop_sequences",
   "stream", "stream_options", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "logprobs",
@@ -104,6 +105,7 @@ function providerSystem(body) {
   if (!keys.length) return { present: false }
   if (keys.length !== 1 || body.instructions != null || (keys[0] !== "system" && Array.isArray(body.messages)) ||
     (keys[0] !== "system_instruction" && body.input != null) ||
+    (keys[0] !== "systemInstruction" && body.contents != null) ||
     [body.messages, body.input].some(items => Array.isArray(items) && items.some(item => systemRole(item?.role)))) return { present: true }
   const key = keys[0], value = body[key]
   let parts
@@ -119,7 +121,8 @@ function providerSystem(body) {
 
 export function requestCapture(body, system = providerSystem(body ?? {})) {
   const chat = Array.isArray(body?.messages)
-  const items = chat ? body.messages : body?.input
+  const gemini = !chat && Array.isArray(body?.contents)
+  const items = chat ? body.messages : gemini ? body.contents : body?.input
   if (typeof items !== "string" && !Array.isArray(items) && !system.present) return { text: undefined, incomplete: true }
   const blocks = []
   let incomplete = false
@@ -127,6 +130,40 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
   const unavailable = () => {
     incomplete = true
     add(null, "[Model content unavailable]", null, false)
+  }
+  const reasoning = () => {
+    incomplete = true
+    add(null, "[Request carries reasoning state]", null, false)
+  }
+  function attachment(part, forcedKind) {
+    const source = part.source ?? part.image_url ?? part.input_audio ?? part.file ?? part.inlineData ?? part.inline_data ?? part.fileData ?? part.file_data ?? part
+    const obj = object(source) ? source : {}
+    const mime = obj.media_type ?? obj.mime_type ?? obj.mimeType ?? part.media_type ?? part.mime_type
+    const type = part.type ?? ""
+    const kind = forcedKind ?? (type.includes("image") || mime?.startsWith?.("image/") ? "image" :
+      type.includes("audio") || mime?.startsWith?.("audio/") ? "audio" : "file")
+    const text = `[${kind[0].toUpperCase()}${kind.slice(1)} attachment]`
+    const candidate = typeof source === "string" ? source : obj.url ?? obj.uri ?? obj.file_uri ?? obj.fileUri ?? obj.file_id ?? part.file_id
+    let data = obj.data ?? obj.file_data ?? part.file_data, reference = candidate, mediaType = mime
+    if (typeof candidate === "string" && candidate.startsWith("data:")) {
+      const match = /^data:([^;,]+)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(candidate)
+      data = match?.[2]; mediaType ??= match?.[1]; reference = undefined
+    }
+    if (typeof data !== "string" || !data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.replace(/=+$/, "").length % 4 === 1 ||
+      (data.includes("=") && data.length % 4 !== 0)) data = undefined
+    else {
+      const canonical = Buffer.from(data, "base64").toString("base64")
+      data = canonical.replace(/=+$/, "") === data.replace(/=+$/, "") ? canonical : undefined
+    }
+    if (typeof reference !== "string" || !reference || reference.startsWith("data:")) reference = undefined
+    if (typeof reference === "string" && /^https?:/i.test(reference)) {
+      try { const url = new URL(reference); if (url.username || url.password || url.search || url.hash) reference = undefined } catch { reference = undefined }
+    } else if (reference && !/^[A-Za-z0-9_.-]+$/.test(reference)) reference = undefined
+    const metadata = { kind, ...(typeof mediaType === "string" ? { media_type: mediaType } : {}),
+      ...(typeof (obj.filename ?? part.filename) === "string" ? { filename: obj.filename ?? part.filename } : {}),
+      ...(data ? { data } : reference ? { reference } : {}) }
+    if (!data && !reference) incomplete = true
+    blocks.push({ role: null, label: null, text, verified: false, attachment: metadata })
   }
   function addCall(call, args, status) {
     const text = toolText(call?.name, args)
@@ -137,6 +174,25 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
     add("tool_call", text, "Tool call", verified)
   }
   function addText(role, value, label = role, status, privileged = false) {
+    const isAttachment = part => requestAttachmentTypes.has(part?.type) || part?.inlineData || part?.inline_data || part?.fileData || part?.file_data
+    if (Array.isArray(value) && value.some(part => isAttachment(part) || ["tool_use", "tool_result", "thinking", "redacted_thinking"].includes(part?.type) || (object(part) && part.type == null))) {
+      let pending = []
+      const flush = () => { if (pending.length) { addText(role, pending, label, status, privileged); pending = [] } }
+      for (const part of value) {
+        if (isAttachment(part)) { flush(); attachment(part) }
+        else if (part?.type === "tool_use") { flush(); addCall(part, typeof part.input === "string" ? part.input : object(part.input) ? JSON.stringify(part.input) : undefined, status) }
+        else if (part?.type === "tool_result") { flush(); addText("tool_result", part.content, "Tool result", status) }
+        else if (object(part?.functionCall)) { flush(); addCall(part.functionCall, object(part.functionCall.args) ? JSON.stringify(part.functionCall.args) : undefined, status) }
+        else if (object(part?.functionResponse)) { flush(); const response = part.functionResponse.response; addText("tool_result", typeof response === "string" ? response : object(response) ? JSON.stringify(response) : undefined, "Tool result", status) }
+        else if (["thinking", "redacted_thinking"].includes(part?.type) || part?.thought === true) { flush(); reasoning() }
+        else if (object(part) && part.type == null && typeof part.text === "string") pending.push({ type: "text", text: part.text })
+        else if (structuredText([part]) !== undefined) pending.push(part)
+        else { flush(); unavailable() }
+      }
+      flush()
+      if (unfinished(status)) incomplete = true
+      return
+    }
     const structured = structuredText(value)
     const verified = !unfinished(status) && structured !== undefined
     const text = structured ?? textOf(value)
@@ -163,22 +219,36 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
     } else unavailable()
   }
   if (chat && (body.input != null || (!system.present && body.instructions != null))) unavailable()
+  if ((chat && body.contents != null) || (gemini && (body.input != null || body.instructions != null))) unavailable()
   if (!chat && !system.present && body.instructions != null && body.instructions !== "") addText("system", body.instructions, "system", undefined, typeof body.instructions === "string")
   if (typeof items === "string") {
     add("user", items)
   } else if (!Array.isArray(items)) {
     unavailable()
   } else for (const item of items) {
-    if (!chat && ["reasoning", "item_reference"].includes(item?.type)) continue
+    if (!chat && ["reasoning", "thought"].includes(item?.type)) { reasoning(); continue }
+    if (!chat && item?.type === "item_reference") continue
     if (!chat && ["function_call", "custom_tool_call"].includes(item?.type)) {
-      addCall(item, item.arguments ?? item.input, item.status)
+      const args = item.arguments ?? item.input
+      addCall(item, typeof args === "string" ? args : object(args) && item.type === "function_call" ? JSON.stringify(args) : undefined, item.status)
     } else if (!chat && ["function_call_output", "custom_tool_call_output"].includes(item?.type)) {
       addText("tool_result", item.output, "Tool result", item.status)
+    } else if (gemini && ["user", "model"].includes(item?.role) && Array.isArray(item.parts)) {
+      addText(item.role === "model" ? "assistant" : "user", item.parts)
+    } else if (!chat && ["user_input", "model_output"].includes(item?.type) && Array.isArray(item.content)) {
+      addText(item.type === "user_input" ? "user" : "assistant", item.content)
+    } else if (!chat && item?.type === "function_result") {
+      const result = item.result
+      addText("tool_result", object(result) ? JSON.stringify(result) : result, "Tool result")
+    } else if (!chat && ["text", "image", "audio", "file"].includes(item?.type)) {
+      if (item.type === "text") addText("user", item.text)
+      else attachment(item)
     } else if (roles.has(item?.role) && (item.type == null || item.type === "message")) {
       if (item.content != null) addText(item.role, item.content, item.role, item.status, item.refusal == null && item.audio == null && item.tool_calls == null && item.function_call == null)
       else if (item.refusal == null && item.audio == null && item.tool_calls == null && item.function_call == null && item.role !== "assistant") unavailable()
+      if (item.reasoning_content != null || item.reasoning != null) reasoning()
       if (item.refusal != null) addText(item.role, item.refusal, item.role, item.status)
-      if (item.audio != null) add(null, "[non-text attachment]", null, false)
+      if (item.audio != null) attachment(item.audio, "audio")
       if (Array.isArray(item.tool_calls)) {
         for (const call of item.tool_calls) {
           if (call?.type == null || call.type === "function") addCall(call?.function, call?.function?.arguments, item.status)
@@ -197,6 +267,32 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
 const unfinished = status => ["incomplete", "in_progress", "failed", "cancelled"].includes(status)
 const blockText = (label, text) => label === null ? text : `${label}:\n${text}`
 const flattenBlocks = blocks => blocks.map(({ label, text }) => blockText(label, text)).join("\n\n")
+
+export function requestAttachments(blocks, redacted, secrets) {
+  if (!blocks?.length) return undefined
+  let offset = 0, bytes = 0
+  const attachments = []
+  for (const [index, block] of blocks.entries()) {
+    const separator = index ? "\n\n" : ""
+    const content = clean(blockText(block.label, block.text), secrets)
+    const segment = separator + content
+    if (!redacted.startsWith(segment, offset)) return undefined
+    const start = bytes + encoder.encode(separator).length
+    const end = start + encoder.encode(content).length
+    if (block.attachment && content === block.text) {
+      const { data, reference, media_type, filename, kind } = block.attachment
+      const safe = value => typeof value === "string" && clean(value, secrets) === value
+      const raw = data && Buffer.from(data, "base64")
+      const secretBytes = raw && secrets.some(secret => secret && raw.includes(Buffer.from(secret)))
+      if ((data && !secretBytes) || (reference && safe(reference))) attachments.push({ start, end, kind,
+        ...(safe(media_type) ? { media_type } : {}), ...(safe(filename) ? { filename } : {}),
+        ...(data && !secretBytes ? { data } : { reference }) })
+    }
+    offset += segment.length
+    bytes = end
+  }
+  return offset === redacted.length && attachments.length ? attachments : undefined
+}
 
 export function requestSpans(blocks, redacted, secrets, sparse = false) {
   if (!blocks?.length) return undefined
@@ -549,6 +645,11 @@ export default {
       const text = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
       const metadata = call.lease.conversationMetadata
       const body = { ...call.lease.fields, call_id: call.id, type, text, truncated: false }
+      if (type === "request" && blocks) {
+        const attachments = requestAttachments(blocks, text, secrets)
+        if (attachments) body.attachments = attachments
+        if (blocks.some(block => block.attachment) && (attachments?.length ?? 0) !== blocks.filter(block => block.attachment).length) incomplete = true
+      }
       if (metadata) {
         if (call.conversation) body.conversation_id = call.conversation
         if (incomplete) body.incomplete = true
@@ -583,6 +684,7 @@ export default {
       // system channel and no references to earlier input.
       const comparable = captured && !referencesContext(body) && (body.type === undefined || body.type === "response.create") &&
         (!system.present || system.parts !== undefined) &&
+        !(body.contents != null && (body.messages != null || body.input != null || body.instructions != null)) &&
         !(Array.isArray(body.messages) && (body.input != null || body.instructions != null))
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
         call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined)
