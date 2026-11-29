@@ -45,14 +45,7 @@ var credentialPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b(sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}`),
 }
 
-const observationTextLimit = 8192
-
 func observationText(text, key string) (string, bool) {
-	// Omit oversized content altogether, so a credential is never cut in half
-	// before filtering and filtering work stays bounded.
-	if len(text) > observationTextLimit {
-		return "[omitted: content too large]", true
-	}
 	if key != "" {
 		text = strings.ReplaceAll(text, key, "[redacted]")
 	}
@@ -62,7 +55,7 @@ func observationText(text, key string) (string, bool) {
 	return text, false
 }
 
-// ObservationText applies the monitor's bounded, best-effort text redaction.
+// ObservationText applies the monitor's best-effort text redaction.
 func ObservationText(text string) (string, bool) {
 	return observationText(text, "")
 }
@@ -144,9 +137,6 @@ func (o *attemptObservation) publish(kind string, payload any, truncated, incomp
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return
-	}
-	if !modelmonitor.RequestMessagesWithinBudget(len(b), 2*observationTextLimit, messages) {
-		messages = nil
 	}
 	modelmonitor.PublishFor(o.generation, modelmonitor.Event{Component: o.component, CallID: o.id, Time: time.Now(), Type: kind, Payload: b, Truncated: truncated, Incomplete: incomplete,
 		ConversationID: o.conversation, ConversationStart: kind == "request" && o.start, RequestMessages: messages})

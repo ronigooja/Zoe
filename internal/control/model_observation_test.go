@@ -15,7 +15,7 @@ import (
 	"github.com/ronigooja/Zoe/internal/modelmonitor/diagnostics"
 )
 
-func TestModelObservationBodyLimitDiagnostic(t *testing.T) {
+func TestModelObservationLargeBodyDecoded(t *testing.T) {
 	diagnostics.Flush()
 	var output bytes.Buffer
 	old, level := log.Writer(), logging.CurrentLevel()
@@ -32,8 +32,8 @@ func TestModelObservationBodyLimitDiagnostic(t *testing.T) {
 	w := httptest.NewRecorder()
 	(&Server{}).handleModelObservation(w, r)
 	diagnostics.Flush()
-	if w.Code != 400 || !strings.Contains(output.String(), "reason=body_too_large") || strings.Contains(output.String(), "private-") {
-		t.Fatal("oversized ingress not diagnosed without leaking input")
+	if w.Code != 400 || !strings.Contains(output.String(), "reason=invalid_assignment") || strings.Contains(output.String(), "private-") {
+		t.Fatal("large ingress was not decoded without leaking input")
 	}
 }
 

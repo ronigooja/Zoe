@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +29,7 @@ func TestObservationLossDiagnostics(t *testing.T) {
 		log.SetOutput(old)
 		logging.SetLevel(level)
 	})
-	s := &observationSender{runID: "test-run-private", queue: make(chan observationItem, 1), seen: make(map[string]bool)}
+	s := &observationSender{runID: "test-run-private", seen: make(map[string]bool)}
 	s.lease.Store(&observationLease{Boot: "boot", Generation: 1})
 	ctx := context.WithValue(context.Background(), observationKey{}, s)
 	observeMessages(ctx, "private-session", nil)
@@ -38,7 +39,7 @@ func TestObservationLossDiagnostics(t *testing.T) {
 	recordObservationUploadFailure(ctx, s.runID, "response", nil, context.DeadlineExceeded)
 	recordObservationUploadFailure(ctx, s.runID, "gap", nil, errors.New("private-network-error"))
 	diagnostics.Flush()
-	for _, want := range []string{"reason=poll_baseline_unknown", "reason=queue_full", "reason=upload_timeout", "reason=http_rejected", "status=413", "reason=network"} {
+	for _, want := range []string{"reason=poll_baseline_unknown", "reason=upload_timeout", "reason=http_rejected", "status=413", "reason=network"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("missing %q", want)
 		}
@@ -50,7 +51,7 @@ func TestObservationLossDiagnostics(t *testing.T) {
 
 func TestModelObservationRedactionAndBound(t *testing.T) {
 	text, truncated := redactObservation("Bearer abc123 password=hunter2 known-secret "+strings.Repeat("x", 9000), []string{"known-secret"})
-	if !truncated || len(text) > 8192 || strings.Contains(text, "abc123") || strings.Contains(text, "hunter2") || strings.Contains(text, "known-secret") {
+	if truncated || !strings.Contains(text, strings.Repeat("x", 9000)) || strings.Contains(text, "abc123") || strings.Contains(text, "hunter2") || strings.Contains(text, "known-secret") {
 		t.Fatal("redaction or bound failed")
 	}
 }
@@ -71,7 +72,7 @@ func TestFreshWorkerPromptExcludesInheritedContext(t *testing.T) {
 }
 
 func TestModelObservationDedupAndToolBoundary(t *testing.T) {
-	s := &observationSender{queue: make(chan observationItem, 8), seen: make(map[string]bool)}
+	s := &observationSender{seen: make(map[string]bool)}
 	s.lease.Store(&observationLease{Boot: "boot", Generation: 1})
 	ctx := context.WithValue(context.Background(), observationKey{}, s)
 	observeMessages(ctx, "session", nil)
@@ -81,7 +82,8 @@ func TestModelObservationDedupAndToolBoundary(t *testing.T) {
 	if len(s.queue) != 1 {
 		t.Fatalf("got %d observations", len(s.queue))
 	}
-	item := <-s.queue
+	item := s.queue[0]
+	s.queue = s.queue[1:]
 	if item.typ != "tool_call" || item.text != "read" {
 		t.Fatalf("unexpected tool observation: %+v", item)
 	}
@@ -93,7 +95,7 @@ func TestModelObservationDedupAndToolBoundary(t *testing.T) {
 }
 
 func TestRotationObservationContextAndContentFallback(t *testing.T) {
-	s := &observationSender{queue: make(chan observationItem, 8), seen: make(map[string]bool)}
+	s := &observationSender{seen: make(map[string]bool)}
 	s.lease.Store(&observationLease{Boot: "boot", Generation: 1})
 	ctx := context.WithValue(context.Background(), observationKey{}, s)
 	ctx = context.WithValue(ctx, rotationObservationKey{}, true)
@@ -103,7 +105,8 @@ func TestRotationObservationContextAndContentFallback(t *testing.T) {
 	m.Time.Created = time.Now().Add(time.Second).UnixMilli()
 	observeMessages(ctx, "rotation-session", []opencode.Message{m})
 	for _, want := range []string{"request", "response"} {
-		item := <-s.queue
+		item := s.queue[0]
+		s.queue = s.queue[1:]
 		if item.source != "worker_rotation" || item.typ != want || item.conversationStart != (want == "request") {
 			t.Fatalf("unexpected event: %+v", item)
 		}
@@ -111,7 +114,7 @@ func TestRotationObservationContextAndContentFallback(t *testing.T) {
 }
 
 func TestPollingBaselinesPreventHistoryReplay(t *testing.T) {
-	s := &observationSender{queue: make(chan observationItem, 8), seen: make(map[string]bool)}
+	s := &observationSender{seen: make(map[string]bool)}
 	ctx := context.WithValue(context.Background(), observationKey{}, s)
 	old := opencode.Message{ID: "old", Type: "assistant", Text: "private history"}
 	old.Time.Created = time.Now().Add(-time.Hour).UnixMilli()
@@ -167,19 +170,21 @@ func TestGapRetryAndGenerationFence(t *testing.T) {
 	}
 }
 
-func TestObservationDoesNotDedupBeforeLeaseOrQueue(t *testing.T) {
-	s := &observationSender{queue: make(chan observationItem, 1), seen: make(map[string]bool)}
+func TestObservationQueueUnboundedAndOrdered(t *testing.T) {
+	s := &observationSender{}
 	ctx := context.WithValue(context.Background(), observationKey{}, s)
-	observeModel(ctx, "s", "response", "a", "a")
+	observeModel(ctx, "s", "response", "before", "before")
 	s.lease.Store(&observationLease{Boot: "boot", Generation: 1})
-	observeModel(ctx, "s", "response", "a", "a")
-	observeModel(ctx, "s", "response", "b", "b")
-	if s.gap.Load() == nil {
-		t.Fatal("overflow not reported")
+	for i := 0; i < 5000; i++ {
+		key := fmt.Sprint(i)
+		observeModel(ctx, "s", "response", key, key)
 	}
-	<-s.queue
-	observeModel(ctx, "s", "response", "b", "b")
-	if len(s.queue) != 1 {
-		t.Fatal("overflow prematurely deduplicated")
+	if len(s.queue) != 5000 {
+		t.Fatalf("got %d events", len(s.queue))
+	}
+	for i, item := range s.queue {
+		if item.text != fmt.Sprint(i) {
+			t.Fatalf("out of order at %d", i)
+		}
 	}
 }

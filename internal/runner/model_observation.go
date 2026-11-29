@@ -12,9 +12,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ronigooja/Zoe/contracts"
 	"github.com/ronigooja/Zoe/internal/agents/opencode"
@@ -38,7 +38,10 @@ type observationItem struct {
 type observationSender struct {
 	runID     string
 	lease     atomic.Pointer[observationLease]
-	queue     chan observationItem
+	mu        sync.Mutex
+	queue     []observationItem
+	wake      chan struct{}
+	closed    bool
 	secrets   []string
 	seen      map[string]bool
 	gap       atomic.Pointer[observationLease]
@@ -65,14 +68,7 @@ func redactObservation(s string, secrets []string) (string, bool) {
 		}
 	}
 	s = credentialPattern.ReplaceAllString(s, "[redacted]")
-	truncated := len(s) > 8192
-	if truncated {
-		s = s[:8192]
-		for !utf8.ValidString(s) {
-			s = s[:len(s)-1]
-		}
-	}
-	return s, truncated
+	return s, false
 }
 
 func startModelObservation(ctx context.Context, e *Engine, c contracts.JobClaim) context.Context {
@@ -80,7 +76,7 @@ func startModelObservation(ctx context.Context, e *Engine, c contracts.JobClaim)
 	if !ok {
 		return ctx
 	}
-	s := &observationSender{runID: c.RunID, queue: make(chan observationItem, 32), secrets: []string{client.token}, seen: make(map[string]bool)}
+	s := &observationSender{runID: c.RunID, wake: make(chan struct{}, 1), secrets: []string{client.token}, seen: make(map[string]bool)}
 	if runtime, ok := e.Runtime.(OpenCodeRuntime); ok {
 		s.secrets = append(s.secrets, runtime.Password)
 	}
@@ -106,28 +102,56 @@ func (s *observationSender) run(ctx context.Context, c *ControlClient, claim con
 		var lease observationLease
 		if r.StatusCode == 200 && json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&lease) == nil && lease.Generation != 0 && lease.Boot != "" {
 			lease.expires = time.Now().Add(3 * time.Second)
-			s.lease.Store(&lease)
+			if ctx.Err() == nil {
+				s.lease.Store(&lease)
+			}
 		} else {
 			s.lease.Store(nil)
 		}
 	}
-	refresh()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	go func() {
+		refresh()
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				refresh()
+				s.flushGap(ctx, c, claim, path)
+			}
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			s.lease.Store(nil)
-			// Report only observations actually left queued; do not upload them.
-			for pending := len(s.queue); pending > 0; pending-- {
-				item := <-s.queue
+			s.mu.Lock()
+			s.closed = true
+			pending := s.queue
+			s.queue = nil
+			s.mu.Unlock()
+			for _, item := range pending {
 				diagnostics.Record("runner", "run_ended_queued", claim.RunID, item.typ, 0)
 			}
 			return
-		case <-ticker.C:
-			refresh()
-			s.flushGap(ctx, c, claim, path)
-		case item := <-s.queue:
+		case <-s.wake:
+			s.mu.Lock()
+			if len(s.queue) == 0 {
+				s.mu.Unlock()
+				continue
+			}
+			item := s.queue[0]
+			s.queue[0] = observationItem{}
+			s.queue = s.queue[1:]
+			if len(s.queue) > 0 {
+				select {
+				case s.wake <- struct{}{}:
+				default:
+				}
+			}
+			s.mu.Unlock()
 			fields := map[string]any{"boot": item.lease.Boot, "generation": item.lease.Generation, "attempt_id": claim.AttemptID, "fence": claim.Fence, "call_id": item.call, "source": item.source, "type": item.typ, "text": item.text, "truncated": item.truncated}
 			if item.conversationStart && item.lease.ConversationMetadata {
 				fields["conversation_start"] = true
@@ -136,7 +160,7 @@ func (s *observationSender) run(ctx context.Context, c *ControlClient, claim con
 			if err != nil {
 				continue
 			}
-			requestCtx, cancel := context.WithTimeout(ctx, time.Second)
+			requestCtx, cancel := context.WithCancel(ctx)
 			r, err := c.request(requestCtx, http.MethodPost, path, body, "")
 			if err == nil {
 				r.Body.Close()
@@ -211,24 +235,30 @@ func observeModelEvent(ctx context.Context, session, typ, key, text string, conv
 	if !ok {
 		return
 	}
-	// Polling is repetitive; bound memory and never replay observations to a later subscription.
-	digest := sha256.Sum256([]byte(source + "\x00" + session + "\x00" + typ + "\x00" + key))
-	id := hex.EncodeToString(digest[:])
-	if s.seen[id] || len(s.seen) >= 4096 {
-		return
-	}
+
 	lease := s.lease.Load()
 	if lease == nil || (!lease.expires.IsZero() && time.Now().After(lease.expires)) {
 		return
 	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%s\x00%s", lease.Boot, lease.Generation, source, session, typ, key)))
+	id := hex.EncodeToString(digest[:])
 	text, truncated := redactObservation(text, s.secrets)
 	call := sha256.Sum256([]byte(session))
-	select {
-	case s.queue <- observationItem{lease: *lease, source: source, typ: typ, call: hex.EncodeToString(call[:]), text: text, truncated: truncated, conversationStart: conversationStart}:
-		s.seen[id] = true
-	default:
-		diagnostics.Record("runner", "queue_full", s.runID, typ, 0)
-		s.gap.Store(lease)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.seen[id] {
+		return
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]bool)
+	}
+	s.queue = append(s.queue, observationItem{lease: *lease, source: source, typ: typ, call: hex.EncodeToString(call[:]), text: text, truncated: truncated, conversationStart: conversationStart})
+	s.seen[id] = true
+	if s.wake != nil {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -283,7 +313,7 @@ func observeMessages(ctx context.Context, session string, messages []opencode.Me
 			created = m.Info.Time.Created
 		}
 		createdAt := time.UnixMilli(created)
-		if baseline.blocked[id] || created <= 0 || !createdAt.After(baseline.since) || createdAt.After(time.Now().Add(time.Second)) {
+		if baseline.blocked[id] || created <= 0 || !createdAt.After(baseline.since) {
 			continue
 		}
 		if m.Text != "" {
@@ -302,7 +332,7 @@ func observeMessages(ctx context.Context, session string, messages []opencode.Me
 			}
 			if typ == "tool" { // Never forward tool arguments, output, title, or raw errors.
 				name, _ := part["tool"].(string)
-				if name != "" && len(name) <= 64 && regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`).MatchString(name) {
+				if name != "" && regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`).MatchString(name) {
 					observeModel(ctx, session, "tool_call", id+"\x00"+name, name)
 				}
 			}

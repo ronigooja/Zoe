@@ -1,18 +1,17 @@
 package control
 
 import (
-	"database/sql"
-	"errors"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 	"github.com/ronigooja/Zoe/internal/modelmonitor/diagnostics"
@@ -41,7 +40,7 @@ type modelObservation struct {
 }
 
 var modelObservationID = regexp.MustCompile(`^[a-f0-9]{64}$`)
-var modelObservationTool = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
+var modelObservationTool = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 var modelObservationCredential = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\s*[:=]\s*["']?)[^\s"',;]+|\b(?:sk|ghp|github_pat)_[A-Za-z0-9_-]{8,}\b|\bsk-[A-Za-z0-9_-]{8,}\b`)
 
 func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) {
@@ -58,14 +57,10 @@ func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) 
 		in.Attempt = r.URL.Query().Get("attempt_id")
 		in.Fence, _ = strconv.ParseUint(r.URL.Query().Get("fence"), 10, 64)
 	} else {
-		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 20<<10))
+		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
 		if err := d.Decode(&in); err != nil {
 			reason := "invalid_json"
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
-				reason = "body_too_large"
-			}
 			diagnostics.Record("ingress", reason, r.PathValue("run_id"), "", 400)
 			http.Error(w, "invalid request", 400)
 			return
@@ -100,7 +95,7 @@ func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "conversation_metadata": true})
 		return
 	}
-	if in.Boot == "" || in.Boot != modelObservationBoot || in.Generation == 0 || !modelObservationID.MatchString(in.CallID) || len(in.Text) > 16384 || (in.Source != "worker" && in.Source != "worker_rotation") || (in.Type != "request" && in.Type != "response" && in.Type != "tool_call" && in.Type != "gap") || (in.Source == "worker_rotation" && in.Type == "tool_call") || (in.Type == "tool_call" && !modelObservationTool.MatchString(in.Text)) || (in.Type == "gap" && (in.Text != "" || in.Truncated)) {
+	if in.Boot == "" || in.Boot != modelObservationBoot || in.Generation == 0 || !modelObservationID.MatchString(in.CallID) || (in.Source != "worker" && in.Source != "worker_rotation") || (in.Type != "request" && in.Type != "response" && in.Type != "tool_call" && in.Type != "gap") || (in.Source == "worker_rotation" && in.Type == "tool_call") || (in.Type == "tool_call" && !modelObservationTool.MatchString(in.Text)) || (in.Type == "gap" && (in.Text != "" || in.Truncated)) {
 		diagnostics.Record("ingress", "invalid_observation", r.PathValue("run_id"), in.Type, 400)
 		http.Error(w, "invalid request", 400)
 		return
@@ -116,13 +111,6 @@ func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	in.Text = modelObservationCredential.ReplaceAllString(in.Text, "[redacted]")
-	if len(in.Text) > 8192 {
-		in.Text = in.Text[:8192]
-		for !utf8.ValidString(in.Text) {
-			in.Text = in.Text[:len(in.Text)-1]
-		}
-		in.Truncated = true
-	}
 	payload, _ := json.Marshal(map[string]any{"origin": "opencode_observed", "not_provider_request": true, "text": in.Text})
 	// Worker sessions can be replaced within the same run. A rotation-summary
 	// request, on the other hand, uses its own standalone runtime session.

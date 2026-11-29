@@ -22,9 +22,9 @@ func TestObservationTextFiltersAndBounds(t *testing.T) {
 			t.Fatalf("secret %q was not redacted: %s", secret, text)
 		}
 	}
-	text, truncated = observationText(strings.Repeat("x", observationTextLimit+1), "")
-	if !truncated || strings.Contains(text, "xxx") {
-		t.Fatal("oversized text was not omitted")
+	text, truncated = observationText(strings.Repeat("x", 20000), "")
+	if truncated || text != strings.Repeat("x", 20000) {
+		t.Fatal("large text was not preserved")
 	}
 }
 
