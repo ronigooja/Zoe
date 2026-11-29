@@ -190,18 +190,26 @@ export function requestSpans(blocks, redacted, secrets, sparse = false) {
 
 const systemRole = role => role === "system" || role === "developer"
 const contextItemKey = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._/-]*$/u
+const promptFileName = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.[tT][xX][tT]$/u
 
-function contextSnapshot(system) {
+function contextSnapshot(system, agentSystem) {
   if (!Array.isArray(system) || !system.length || system.some(part => part?.type !== "text" || typeof part.text !== "string" || !part.text)) return undefined
-  return system.map(({ text, metadata }) => {
-    // v2.4.1 explicitly supplies the named instruction sources. Do not assign
-    // an origin from a heading, part index, missing metadata, or model ID.
-    const instructions = metadata?.experimental?.instructions
-    if (Array.isArray(instructions) && instructions.length && instructions.every(item => typeof item?.text === "string") &&
-      instructions.map(item => item.text).join("\n\n") === text) {
-      return { text, source: "instructions", items: instructions.map(({ key, text }) => ({ key, text })) }
+  return system.map(({ text, metadata }, index) => {
+    if (index === 0) {
+      const file = metadata?.["ronigooja.prompts.file"]
+      if (typeof file?.name === "string" && promptFileName.test(file.name) && file.digest === createHash("sha256").update(text, "utf8").digest("hex")) {
+        return { text, source: `prompts/${file.name}` }
+      }
+      return { text, source: file != null || agentSystem === undefined ? undefined : agentSystem ? "agent system" : "built-in default" }
     }
-    return { text }
+    if (text.startsWith("# Your Model")) return { text, source: "model identity" }
+    const instructions = metadata?.experimental?.instructions
+    if (instructions !== undefined) {
+      const items = Array.isArray(instructions) && instructions.length && instructions.every(item => typeof item?.text === "string") &&
+        instructions.map(item => item.text).join("\n\n") === text ? instructions.map(({ key, text }) => ({ key, text })) : undefined
+      return { text, source: "instructions", items }
+    }
+    return { text, source: "plugin" }
   })
 }
 
@@ -561,19 +569,16 @@ export default {
           return
         }
         try {
-          // Inspect the final draft after all context callbacks have run.
-          const snapshot = contextSnapshot(draft.system)
+          const system = draft.system
           delete pending.draft
-          if (!snapshot) return
-          const first = snapshot[0]
-          // The selected agent's effective system is source evidence only
-          // when the entire first hook part exactly equals that definition.
-          if (!first.source && ctx.agent?.get) {
+          let agentSystem
+          if (ctx.agent?.get) {
             try {
               const { data } = await ctx.agent.get({ agentID: agent })
-              if (data?.system === first.text) first.source = "agent system"
-            } catch {} // An unavailable agent definition says nothing about the origin.
+              if (object(data)) agentSystem = typeof data.system === "string" ? data.system : ""
+            } catch {}
           }
+          const snapshot = contextSnapshot(system, agentSystem)
           if (contexts.get(sessionID) === pending) pending.snapshot = snapshot
         } catch { delete pending.draft } // Bad hook metadata must not alter dispatch.
       })

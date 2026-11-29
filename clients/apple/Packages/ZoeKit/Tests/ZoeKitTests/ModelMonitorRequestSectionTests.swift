@@ -174,6 +174,19 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
         XCTAssertEqual(sections.map(\.body), ["base", "\n\nextra\n\n", "identity"])
     }
 
+    func testFullyMatchedInitialSystemDoesNotShowOutboundSystem() throws {
+        let built = compose([.block(role: "system", content: "base\nidentity\nplugin", complete: true)])
+        let span = built.spans[0]
+        let event = request(built.text, spans: built.spans, contextSources: [
+            .init(start: span.start, end: span.start + 4, source: "built-in default", items: nil),
+            .init(start: span.start + 5, end: span.start + 13, source: "model identity", items: nil),
+            .init(start: span.start + 14, end: span.end, source: "plugin", items: nil),
+        ])
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: false))
+        XCTAssertEqual(sections.map(\.title), ["built-in default", "model identity", "plugin"])
+        XCTAssertEqual(sections.map(\.body), ["base", "identity", "plugin"])
+    }
+
     func testUnverifiedInstructionsAreNotAssignedASource() throws {
         let text = "system:\nnot an indexed instruction"
         let sections = try XCTUnwrap(request(text, spans: nil).requestSections(embeddedJSON: true))

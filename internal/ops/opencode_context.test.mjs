@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -233,7 +234,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
     }
-    cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, agent: { get: async () => ({ data: { system: "始" } }) } })
+    cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, agent: { get: async ({ agentID }) => ({ data: agentID === "default" ? {} : { system: "始" } }) } })
     const body = '{"messages":[{"role":"user","content":"question"}],"model":"wire-model","tools":[{"name":"code_mode"}],"reasoning_effort":"low"}'
     const output = '{"choices":[{"message":{"role":"assistant","content":"answer"}}]}'
     const request = new Request("https://example.invalid/v1/chat/completions", { method: "POST", body })
@@ -358,6 +359,9 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       ["duplicate-wire", "環\n\n境"],
       ["overlap-wire", "環\n\n境"],
       ["duplicate-draft", "環\n\n境"],
+      ["built-in-default", "環\n\n境"],
+      ["selected-file", "環\n\n境"],
+      ["stale-file-marker", "環\n\n境"],
     ]
     const priorCount = count
     count += snapshots.length
@@ -368,16 +372,21 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
         { type: "text", text: "始" },
         { type: "text", text: sessionID === "overlap-wire" ? "始\n環" : sessionID === "duplicate-draft" ? "始" : "# Your Model\nUnmarked, not evidence of origin" },
         { type: "text", text: "Stale before later context callback" },
+        { type: "text", text: "Plugin fixture" },
       ]
-      const draft = { ...event, sessionID, agent: "agent", system }
+      const draft = { ...event, sessionID, agent: sessionID === "built-in-default" ? "default" : "agent", system }
       hooks.get("context")(draft)
       if (sessionID === "ambiguous-draft") hooks.get("context")(draft)
+      if (sessionID.endsWith("file") || sessionID === "stale-file-marker") {
+        system[0].metadata = { "ronigooja.prompts.file": { name: "fixture.txt",
+          digest: createHash("sha256").update(sessionID === "selected-file" ? system[0].text : "previous fixture").digest("hex") } }
+      }
       system[2] = { type: "text", text: draftText, metadata: { experimental: { instructions: draftText.split("\n\n").map((text, i) => ({ key: ["core/codemode", "core/environment"][i], text })) } } }
       const expected = structuredClone(system)
       await hooks.get("model.request")(draft)
       assert.deepEqual(draft.system, expected)
       const wireText = sessionID === "overlap-wire" ? `始\n${instruction}` :
-        [system[0].text, "追加 outbound text", sessionID === "duplicate-draft" ? "unrelated" : system[1].text, instruction,
+        [system[0].text, ...(sessionID === "provenance-http" ? [] : ["追加 outbound text"]), sessionID === "duplicate-draft" ? "unrelated" : system[1].text, instruction, system[3].text,
           ...(sessionID === "duplicate-wire" ? [instruction] : [])].join("\n")
       const outbound = { ...draft, model: sessionID === "different-model" ? { ...draft.model, id: "other" } : draft.model }
       if (sessionID === "provenance-http") {
@@ -397,21 +406,31 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       timer = setTimeout(() => reject(new Error("source observation timed out")), 2000)
     })])).slice(priorCount)
     const bySession = sessionID => sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
-    assert.equal(sourceEvents.filter(input => input.context_sources).length, 5)
+    const labels = sessionID => bySession(sessionID).context_sources?.map(({ source }) => source)
+    assert.equal(sourceEvents.filter(input => input.context_sources).length, 8)
     for (const sessionID of ["different-wire", "duplicate-wire"]) {
-      assert.deepEqual(bySession(sessionID).context_sources, [{ source: "agent system", start: 8, end: 11 }])
+      assert.deepEqual(labels(sessionID), ["agent system", "model identity", "plugin"])
     }
-    assert.deepEqual(bySession("duplicate-draft").context_sources.map(({ source }) => source), ["instructions"])
+    assert.deepEqual(labels("duplicate-draft"), ["instructions", "plugin"])
+    assert.deepEqual(labels("built-in-default"), ["built-in default", "model identity", "instructions", "plugin"])
+    assert.deepEqual(labels("selected-file"), ["prompts/fixture.txt", "model identity", "instructions", "plugin"])
+    assert.deepEqual(labels("stale-file-marker"), ["model identity", "instructions", "plugin"])
     assert.equal(bySession("overlap-wire").context_sources, undefined)
     for (const sessionID of ["provenance-http", "provenance-ws"]) {
       const input = bySession(sessionID)
       const bytes = Buffer.from(input.text)
-      const [agent, instructions] = input.context_sources
+      const [agent, , instructions] = input.context_sources
       assert.deepEqual(agent, { source: "agent system", start: 8, end: 11 })
       assert.equal(instructions.source, "instructions")
       assert.equal(bytes.subarray(instructions.start, instructions.end).toString(), "環\n\n境")
       assert.deepEqual(instructions.items.map(({ key, start, end }) => [key, bytes.subarray(start, end).toString()]), [["core/codemode", "環"], ["core/environment", "境"]])
-      assert.deepEqual(input.context_sources.map(({ source }) => source), ["agent system", "instructions"])
+      assert.deepEqual(labels(sessionID), ["agent system", "model identity", "instructions", "plugin"])
+      if (sessionID === "provenance-http") {
+        for (const [index, source] of input.context_sources.entries()) {
+          if (index) assert.equal(source.start - input.context_sources[index - 1].end, 1)
+        }
+        assert.equal(input.context_sources.at(-1).end, input.request_spans[0].end)
+      }
     }
   } finally {
     clearTimeout(timer)
