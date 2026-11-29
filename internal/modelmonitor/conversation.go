@@ -26,10 +26,6 @@ func openCodeSpansValid(e *Event) bool {
 	if e.Component != "opencode_context" || e.Type != "request" || len(e.RequestSpans) == 0 {
 		return false
 	}
-	left := maxPayload - len(e.Payload) - len(`,"request_spans":`)
-	if len(e.RequestSpans) > left {
-		return false
-	}
 	var payload struct {
 		Text string `json:"text"`
 	}
@@ -61,20 +57,25 @@ func openCodeSpansValid(e *Event) bool {
 		}
 		offset = span.End
 	}
-	// Unindexed display text can be present even when capture itself was
-	// complete (for example, when the metadata reached its budget).
 	if tail := text[offset:]; tail != "" && !strings.HasPrefix(tail, "\n\n") && !(e.Truncated && tail == "\n") {
 		return false
 	}
-	b, err := json.Marshal(e.RequestSpans)
-	return err == nil && len(b) <= left
+	return true
 }
 
 // RequestMessagesWithinBudget checks the combined payload and structured
 // representation. Optional messages never displace the existing payload.
 func RequestMessagesWithinBudget(payloadBytes, limit int, messages []RequestMessage) bool {
 	left := limit - payloadBytes - len(`,"request_messages":`)
-	if len(messages) == 0 || left <= 0 || len(messages) > left {
+	if len(messages) > left || !RequestMessagesValid(messages) {
+		return false
+	}
+	b, err := json.Marshal(messages)
+	return err == nil && len(b) <= left
+}
+
+func RequestMessagesValid(messages []RequestMessage) bool {
+	if len(messages) == 0 {
 		return false
 	}
 	for _, m := range messages {
@@ -83,23 +84,21 @@ func RequestMessagesWithinBudget(payloadBytes, limit int, messages []RequestMess
 		default:
 			return false
 		}
-		if len(m.Text) > left || !utf8.ValidString(m.Text) {
+		if !utf8.ValidString(m.Text) {
 			return false
 		}
-		left -= len(m.Text)
 	}
-	b, err := json.Marshal(messages)
-	return err == nil && payloadBytes+len(`,"request_messages":`)+len(b) <= limit
+	return true
 }
 
-func boundConversation(e *Event) {
+func validateConversation(e *Event) {
 	if len(e.ConversationID) > 128 || !utf8.ValidString(e.ConversationID) {
 		e.ConversationID = ""
 	}
 	if e.Type != "request" {
 		e.ConversationStart = false
 	}
-	if e.Type != "request" || e.Truncated || e.Incomplete || !RequestMessagesWithinBudget(len(e.Payload), maxPayload, e.RequestMessages) {
+	if e.Type != "request" || e.Truncated || e.Incomplete || !RequestMessagesValid(e.RequestMessages) {
 		e.RequestMessages = nil
 	} else {
 		e.RequestMessages = append([]RequestMessage(nil), e.RequestMessages...)

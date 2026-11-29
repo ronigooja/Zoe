@@ -1,23 +1,45 @@
 package modelmonitor
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
 
-func TestOverflowEvictsAndStopsCapture(t *testing.T) {
+func TestSlowSubscriberKeepsQueuedEventsAndGapsInOrder(t *testing.T) {
 	s := Subscribe()
 	defer s.Close()
-	for i := 0; i <= queueSize; i++ {
-		Publish(Event{Component: "worker", CallID: "call", Time: time.Now(), Type: "request"})
+	g := Generation()
+	for i := range 512 {
+		PublishFor(g, Event{Component: "worker", CallID: strconv.Itoa(i), Time: time.Now(), Type: "request"})
+		if i%2 == 0 {
+			GapFor(g)
+		}
 	}
-	select {
-	case <-s.Gap:
-	default:
-		t.Fatal("missing gap")
+	if !Enabled() || Generation() != g {
+		t.Fatal("slow subscriber changed capture generation")
 	}
-	if Enabled() {
-		t.Fatal("evicted subscriber remains enabled")
+	timeout := time.After(time.Second)
+	next := func() Item {
+		t.Helper()
+		select {
+		case item, ok := <-s.Events:
+			if !ok {
+				t.Fatal("slow subscriber was closed")
+			}
+			return item
+		case <-timeout:
+			t.Fatal("slow subscriber did not receive the complete backlog")
+			return Item{}
+		}
+	}
+	for i := range 512 {
+		if item := next(); item.Gap || item.Event.CallID != strconv.Itoa(i) {
+			t.Fatalf("event %d missing or out of order: %+v", i, item)
+		}
+		if i%2 == 0 && !next().Gap {
+			t.Fatalf("gap after event %d not delivered", i)
+		}
 	}
 }
 
@@ -103,19 +125,29 @@ func TestGapForOrderedFencedAndRetained(t *testing.T) {
 	}
 }
 
-func TestGapForOverflowEvicts(t *testing.T) {
+func TestCloseStopsDeliveryWithBacklog(t *testing.T) {
 	s := Subscribe()
 	defer s.Close()
 	g := Generation()
-	for i := 0; i <= queueSize; i++ {
+	for range 512 {
 		GapFor(g)
 	}
-	select {
-	case <-s.Gap:
-	default:
-		t.Fatal("overflow did not signal gap")
-	}
+	s.Close()
 	if Generation() != 0 {
-		t.Fatal("overflow did not evict")
+		t.Fatal("closed subscription remains registered")
+	}
+	timeout := time.After(time.Second)
+	for delivered := 0; ; delivered++ {
+		select {
+		case _, ok := <-s.Events:
+			if !ok {
+				return
+			}
+			if delivered >= 2 {
+				t.Fatal("closed subscription continued delivering its backlog")
+			}
+		case <-timeout:
+			t.Fatal("closed subscription left the delivery loop running")
+		}
 	}
 }

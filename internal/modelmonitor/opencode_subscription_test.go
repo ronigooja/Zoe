@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestOpenCodeContextOptInDoesNotFillLegacyQueue(t *testing.T) {
+func TestOpenCodeContextOptInDeliversOnlyToModernSubscribers(t *testing.T) {
 	legacy := Subscribe()
 	defer legacy.Close()
 	if OpenCodeGeneration() != 0 {
@@ -17,20 +17,24 @@ func TestOpenCodeContextOptInDoesNotFillLegacyQueue(t *testing.T) {
 		t.Fatal("opt-in subscription did not activate OpenCode capture")
 	}
 	e := Event{Component: "opencode_context", CallID: "call", Time: time.Now(), Type: "request"}
-	for i := 0; i < queueSize+1; i++ {
+	for range 128 {
 		Publish(e)
 	}
 	select {
 	case <-legacy.Events:
 		t.Fatal("legacy received context")
-	case <-legacy.Gap:
-		t.Fatal("context filled legacy queue")
 	default:
 	}
-	select {
-	case <-modern.Gap:
-	default:
-		t.Fatal("opt-in queue did not receive context")
+	timeout := time.After(time.Second)
+	for range 128 {
+		select {
+		case item := <-modern.Events:
+			if item.Event.Component != "opencode_context" {
+				t.Fatal("opt-in subscriber received the wrong event")
+			}
+		case <-timeout:
+			t.Fatal("opt-in subscriber did not receive all events")
+		}
 	}
 	Publish(Event{Component: "worker", CallID: "call", Time: time.Now(), Type: "request"})
 	select {

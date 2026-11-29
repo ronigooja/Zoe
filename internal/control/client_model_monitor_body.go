@@ -7,21 +7,14 @@ import (
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 )
 
-const (
-	monitorRequestGroupLimit = 500
-	monitorRequestBlockLimit = 256
-	monitorRequestByteLimit  = 32 * 1024
-)
-
 type monitorRequestKey struct {
 	component    string
 	conversation string
 }
 
 type monitorRequestBaseline struct {
-	sequence uint64
-	kind     string
-	blocks   []modelmonitor.RequestMessage
+	kind   string
+	blocks []modelmonitor.RequestMessage
 }
 
 type monitorRequestUpdate struct {
@@ -31,7 +24,7 @@ type monitorRequestUpdate struct {
 
 type monitorRequestBaselines map[monitorRequestKey]monitorRequestBaseline
 
-func (b monitorRequestBaselines) prepare(sequence uint64, event *modelmonitor.Event) monitorRequestUpdate {
+func (b monitorRequestBaselines) prepare(event *modelmonitor.Event) monitorRequestUpdate {
 	if b == nil || (event.Type != "request" && event.Type != "error") {
 		return monitorRequestUpdate{}
 	}
@@ -44,37 +37,25 @@ func (b monitorRequestBaselines) prepare(sequence uint64, event *modelmonitor.Ev
 		if !ok {
 			return update
 		}
-		blocks := make([]modelmonitor.RequestMessage, 0, min(len(event.RequestSpans), monitorRequestBlockLimit))
-		remaining := monitorRequestByteLimit
-		for _, span := range event.RequestSpans[:cap(blocks)] {
+		blocks := make([]modelmonitor.RequestMessage, 0, len(event.RequestSpans))
+		for _, span := range event.RequestSpans {
 			if !span.Complete || span.Start < 0 || span.End < span.Start || span.End > len(text) {
-				break
-			}
-			remaining -= len(span.Role) + span.End - span.Start
-			if remaining < 0 {
 				break
 			}
 			blocks = append(blocks, modelmonitor.RequestMessage{Role: span.Role, Text: text[span.Start:span.End]})
 		}
 		if len(blocks) != 0 {
-			update.baseline = monitorRequestBaseline{sequence, "spans", blocks}
+			update.baseline = monitorRequestBaseline{"spans", blocks}
 			if skip := b.repeated(update, event.ConversationStart); skip != 0 {
 				trimMonitorSpans(event, text, skip)
 			}
 		}
-	} else if !event.Truncated && !event.Incomplete && len(event.RequestMessages) > 0 && len(event.RequestMessages) <= monitorRequestBlockLimit {
-		remaining := monitorRequestByteLimit
-		for _, message := range event.RequestMessages {
-			remaining -= len(message.Role) + len(message.Text)
-			if remaining < 0 {
-				return update
-			}
-		}
+	} else if !event.Truncated && !event.Incomplete && len(event.RequestMessages) > 0 {
 		body := monitorMessageBody(event)
 		if body == nil {
 			return update
 		}
-		update.baseline = monitorRequestBaseline{sequence, "messages", event.RequestMessages}
+		update.baseline = monitorRequestBaseline{"messages", event.RequestMessages}
 		if skip := b.repeated(update, event.ConversationStart); skip != 0 {
 			event.Payload = body(skip)
 		}
@@ -190,19 +171,9 @@ func (b monitorRequestBaselines) commit(update monitorRequestUpdate) {
 		}
 		return
 	}
-	if baseline.sequence == 0 {
+	if len(baseline.blocks) == 0 {
 		delete(b, key)
 		return
-	}
-	if _, ok := b[key]; !ok && len(b) >= monitorRequestGroupLimit {
-		var oldest monitorRequestKey
-		var sequence uint64
-		for entry, stored := range b {
-			if sequence == 0 || stored.sequence < sequence {
-				oldest, sequence = entry, stored.sequence
-			}
-		}
-		delete(b, oldest)
 	}
 	blocks := make([]modelmonitor.RequestMessage, len(baseline.blocks))
 	for i, block := range baseline.blocks {

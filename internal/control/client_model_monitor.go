@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
-	"time"
 
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 	"github.com/ronigooja/Zoe/internal/modelmonitor/diagnostics"
@@ -106,93 +105,47 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 	defer m.source.Close()
 	defer clear(m.baselines)
 	var sequence uint64
-	gapFrame := map[string]any{"channel": "model_monitor", "type": "gap", "subscription_id": m.id}
-	terminal := func() {
-		if ctx.Err() != nil {
-			return
+	gapFrame, _ := encodeClientFrame(map[string]string{"channel": "model_monitor", "type": "gap", "subscription_id": m.id})
+	sendGap := func() bool {
+		clear(m.baselines)
+		if err := c.writeMonitorFrame(ctx, gapFrame); err != nil {
+			if ctx.Err() == nil {
+				diagnostics.Record("writer", "write_failed", m.id, "gap", 0)
+				c.cancel()
+			}
+			return false
 		}
-		if c.monitorWrite(gapFrame) != nil {
-			c.cancel()
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if c.monitorWrite(map[string]any{"channel": "model_monitor", "type": "error", "subscription_id": m.id, "error": map[string]string{"code": "subscription_ended"}}) != nil {
-			c.cancel()
-		}
+		return true
 	}
-	pendingGap := false
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.source.Gap:
-			terminal()
-			return
-		default:
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if pendingGap {
-				admitted, err := c.tryMonitorWrite(gapFrame)
-				if err != nil {
-					c.cancel()
-					return
-				}
-				if admitted {
-					pendingGap = false
-				}
-			}
-		case <-m.source.Gap:
-			terminal()
-			return
-		case item := <-m.source.Events:
-			if item.Gap {
-				clear(m.baselines)
-				pendingGap = true
-			}
-			if pendingGap {
-				admitted, err := c.tryMonitorWrite(gapFrame)
-				if err != nil {
-					c.cancel()
-					return
-				}
-				if !admitted {
-					if !item.Gap {
-						diagnostics.Record("writer", "admission_blocked", m.id, item.Event.Type, 0)
-						sequence++
-					}
-					continue
-				}
-				pendingGap = false
+		case item, ok := <-m.source.Events:
+			if !ok || ctx.Err() != nil {
+				return
 			}
 			if item.Gap {
+				if !sendGap() {
+					return
+				}
 				continue
 			}
 			sequence++
-			frame, update := m.eventFrame(sequence, c.maxBytes, item.Event)
-			admitted, err := c.tryMonitorWrite(frame)
-			if !admitted {
-				diagnostics.Record("writer", "admission_blocked", m.id, item.Event.Type, 0)
-				clear(m.baselines)
-				pendingGap = true
+			frame, update := m.eventFrame(sequence, item.Event)
+			data, err := encodeClientFrame(frame)
+			if err != nil {
+				diagnostics.Record("writer", "encode_failed", m.id, item.Event.Type, 0)
+				if !sendGap() {
+					return
+				}
 				continue
 			}
-			if err == errClientFrameTooLarge {
-				diagnostics.Record("writer", "frame_too_large", m.id, item.Event.Type, 0)
-				terminal()
-				return
-			}
-			if err != nil {
+			if err := c.writeMonitorEvent(ctx, m.id, data); err != nil {
 				if ctx.Err() == nil {
 					diagnostics.Record("writer", "write_failed", m.id, item.Event.Type, 0)
+					c.cancel()
 				}
-				c.cancel()
 				return
 			}
 			m.baselines.commit(update)
@@ -200,26 +153,49 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 	}
 }
 
-func (m *monitorSubscription) eventFrame(sequence uint64, maxBytes int64, event modelmonitor.Event) (map[string]any, monitorRequestUpdate) {
-	update := m.baselines.prepare(sequence, &event)
-	frame := map[string]any{"channel": "model_monitor", "type": "event", "subscription_id": m.id, "sequence": sequence, "event": event}
-	if event.ConversationID == "" && !event.ConversationStart && len(event.RequestSpans) == 0 {
-		return frame, update
+func (m *monitorSubscription) eventFrame(sequence uint64, event modelmonitor.Event) (map[string]any, monitorRequestUpdate) {
+	update := m.baselines.prepare(&event)
+	return map[string]any{"channel": "model_monitor", "type": "event", "subscription_id": m.id, "sequence": sequence, "event": event}, update
+}
+
+func (c *clientSocket) writeMonitorFrame(ctx context.Context, frame []byte) error {
+	if err := c.acquireWriter(ctx, true); err != nil {
+		return err
 	}
-	// Marshal uses at least as many bytes as the writer (which doesn't escape
-	// HTML). Prefer the body over additive metadata on small frames.
-	tooLarge := func() bool {
-		b, err := json.Marshal(frame)
-		return err == nil && int64(len(b)) > maxBytes
+	defer c.releaseWriter()
+	return c.writeFrame(c.ctx, frame)
+}
+
+func (c *clientSocket) writeMonitorEvent(ctx context.Context, id string, frame []byte) error {
+	if int64(len(frame)) <= c.maxBytes {
+		return c.writeMonitorFrame(ctx, frame)
 	}
-	if tooLarge() {
-		event.RequestSpans = nil
-		frame["event"] = event
-		if tooLarge() {
-			event.ConversationID = ""
-			event.ConversationStart = false
-			frame["event"] = event
+	chunk := struct {
+		Channel        string `json:"channel"`
+		Type           string `json:"type"`
+		SubscriptionID string `json:"subscription_id"`
+		Data           []byte `json:"data"`
+		Final          bool   `json:"final"`
+	}{"model_monitor", "event_chunk", id, []byte{}, false}
+	empty, err := encodeClientFrame(chunk)
+	if err != nil {
+		return err
+	}
+	segmentBytes := (c.maxBytes - int64(len(empty))) / 4 * 3
+	if segmentBytes <= 0 {
+		return errClientFrameTooLarge
+	}
+	for len(frame) != 0 {
+		n := int(min(int64(len(frame)), segmentBytes))
+		chunk.Data, frame = frame[:n], frame[n:]
+		chunk.Final = len(frame) == 0
+		data, err := encodeClientFrame(chunk)
+		if err != nil {
+			return err
+		}
+		if err := c.writeMonitorFrame(ctx, data); err != nil {
+			return err
 		}
 	}
-	return frame, update
+	return nil
 }

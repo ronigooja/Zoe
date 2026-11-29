@@ -179,7 +179,7 @@ func TestModelMonitorStructuredRequestBodyBoundaries(t *testing.T) {
 		{unmapped, unmapped.Payload, []string{a.Text}},
 		{short, short.Payload, nil},
 	} {
-		frame, update := m.eventFrame(uint64(i+1), 4096, step.event)
+		frame, update := m.eventFrame(uint64(i+1), step.event)
 		e := assertMonitorBody(t, monitorRawEvent(t, frame), step.body, step.absent...)
 		if e.Truncated != step.event.Truncated || e.Incomplete != step.event.Incomplete || e.ConversationStart != step.event.ConversationStart {
 			t.Fatalf("step %d changed capture flags: %+v", i+1, e)
@@ -206,7 +206,7 @@ func TestModelMonitorModelClientRequestBody(t *testing.T) {
 				{changed, changed.Payload, nil},
 			} {
 				sequence++
-				frame, update := m.eventFrame(sequence, 4096, step.event)
+				frame, update := m.eventFrame(sequence, step.event)
 				assertMonitorBody(t, monitorRawEvent(t, frame), step.body, step.absent...)
 				m.baselines.commit(update)
 			}
@@ -215,7 +215,7 @@ func TestModelMonitorModelClientRequestBody(t *testing.T) {
 	unknown := monitorClientEvent("worker", "unknown", "chat", "single-instructions", "single-input")
 	for range 2 {
 		sequence++
-		frame, update := m.eventFrame(sequence, 4096, unknown)
+		frame, update := m.eventFrame(sequence, unknown)
 		assertMonitorBody(t, monitorRawEvent(t, frame), unknown.Payload)
 		m.baselines.commit(update)
 	}
@@ -251,12 +251,12 @@ func TestModelMonitorSpanRequestBodyTails(t *testing.T) {
 				}
 			}
 			want := monitorTextBody(wantText + step.tail)
-			frame, initial := m.eventFrame(1, 4096, step.base)
+			frame, initial := m.eventFrame(1, step.base)
 			assertMonitorBody(t, monitorRawEvent(t, frame), step.base.Payload)
-			frame, _ = m.eventFrame(2, 4096, step.body)
+			frame, _ = m.eventFrame(2, step.body)
 			assertMonitorBody(t, monitorRawEvent(t, frame), step.body.Payload)
 			m.baselines.commit(initial)
-			frame, _ = m.eventFrame(2, 4096, step.body)
+			frame, _ = m.eventFrame(2, step.body)
 			e := assertMonitorBody(t, monitorRawEvent(t, frame), want, first.Text)
 			if !reflect.DeepEqual(e.RequestSpans, step.want.RequestSpans) || e.Truncated != step.body.Truncated || e.Incomplete != step.body.Incomplete {
 				t.Fatalf("wrong spans or capture flags: %+v", e)
@@ -265,61 +265,55 @@ func TestModelMonitorSpanRequestBodyTails(t *testing.T) {
 	}
 }
 
-func TestModelMonitorRequestBodyFrameBudget(t *testing.T) {
+func TestModelMonitorRequestBodyKeepsSpansAndAdvancesOnlyOnCommit(t *testing.T) {
 	m := monitorSubscription{id: "sub", baselines: make(monitorRequestBaselines)}
 	first := modelmonitor.RequestMessage{Role: "user", Text: strings.Repeat("repeated-é", 32)}
 	second := modelmonitor.RequestMessage{Role: "assistant", Text: "accepted-😀"}
 	third := modelmonitor.RequestMessage{Role: "user", Text: "still-new"}
 	base := monitorSpanEvent("conversation", false, first)
-	_, initial := m.eventFrame(1, 4096, base)
+	_, initial := m.eventFrame(1, base)
 	m.baselines.commit(initial)
 
 	current := monitorSpanEvent("conversation", false, first, second)
 	want := monitorSpanEvent("conversation", false, second)
-	want.RequestSpans = nil
-	frame, _ := (&monitorSubscription{id: m.id}).eventFrame(2, 4096, want)
-	budget, _ := json.Marshal(frame)
-	frame, update := m.eventFrame(2, int64(len(budget)), current)
+	frame, update := m.eventFrame(2, current)
 	e := assertMonitorBody(t, monitorRawEvent(t, frame), want.Payload, "repeated-é")
-	if len(e.RequestSpans) != 0 {
-		t.Fatalf("spans should not fit the budget: %+v", e)
+	if !reflect.DeepEqual(e.RequestSpans, want.RequestSpans) {
+		t.Fatalf("rebased spans differ: %+v", e.RequestSpans)
 	}
 	next := monitorSpanEvent("conversation", false, first, second, third)
-	frame, _ = m.eventFrame(3, 4096, next)
+	frame, _ = m.eventFrame(3, next)
 	assertMonitorBody(t, monitorRawEvent(t, frame), monitorSpanEvent("conversation", false, second, third).Payload, "repeated-é")
 	m.baselines.commit(update)
-	frame, _ = m.eventFrame(3, 4096, next)
+	frame, _ = m.eventFrame(3, next)
 	assertMonitorBody(t, monitorRawEvent(t, frame), monitorSpanEvent("conversation", false, third).Payload, "repeated-é", second.Text)
 }
 
-func TestModelMonitorRequestBaselineLimits(t *testing.T) {
+func TestModelMonitorRequestBaselinesKeepAllConversationsAndBlocks(t *testing.T) {
 	b := make(monitorRequestBaselines)
 	block := modelmonitor.RequestMessage{Role: "user", Text: "same-block"}
-	for i := 1; i <= monitorRequestGroupLimit+1; i++ {
+	for i := 1; i <= 501; i++ {
 		e := monitorMessageEvent(fmt.Sprint(i), block)
-		b.commit(b.prepare(uint64(i), &e))
+		b.commit(b.prepare(&e))
 	}
-	if len(b) != monitorRequestGroupLimit {
+	if len(b) != 501 {
 		t.Fatalf("baseline count: %d", len(b))
 	}
-	if _, ok := b[monitorRequestKey{"opencode_context", "1"}]; ok {
-		t.Fatal("oldest baseline was not evicted")
+	first := monitorMessageEvent("1", block)
+	b.prepare(&first)
+	if !bytes.Equal(first.Payload, monitorTextBody("")) {
+		t.Fatal("oldest baseline was not used")
 	}
-	long := make([]modelmonitor.RequestMessage, monitorRequestBlockLimit+1)
+	long := make([]modelmonitor.RequestMessage, 257)
 	for i := range long {
 		long[i] = block
 	}
-	span := monitorSpanEvent("span", false, long...)
-	b.commit(b.prepare(1000, &span))
-	b.prepare(1001, &span)
-	if len(span.RequestSpans) != 1 || !bytes.Equal(span.Payload, monitorSpanEvent("span", false, block).Payload) {
-		t.Fatalf("span prefix exceeded bound: %+v", span)
-	}
-	for _, event := range []modelmonitor.Event{monitorMessageEvent("oversize", long...), monitorMessageEvent("bytes", modelmonitor.RequestMessage{Role: "user", Text: strings.Repeat("x", monitorRequestByteLimit+1)})} {
-		update := b.prepare(1002, &event)
-		b.commit(update)
-		if _, ok := b[update.key]; ok {
-			t.Fatal("unbounded full snapshot retained")
+	long[0].Text = strings.Repeat("界", 11*1024)
+	for _, event := range []modelmonitor.Event{monitorSpanEvent("spans", false, long...), monitorMessageEvent("messages", long...)} {
+		b.commit(b.prepare(&event))
+		b.prepare(&event)
+		if len(event.RequestSpans) != 0 || !bytes.Equal(event.Payload, monitorTextBody("")) {
+			t.Fatalf("large %s baseline did not remove the entire repeated body", event.ConversationID)
 		}
 	}
 }

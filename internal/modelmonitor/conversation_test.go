@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-func TestStructuredRequestUsesExistingBudgetWithoutReplacingPayload(t *testing.T) {
+func TestStructuredRequestRetainsLargePayloadAndCopiesMessages(t *testing.T) {
 	s := Subscribe()
 	defer s.Close()
-	for _, size := range []int{1024, 20 * 1024} {
+	for _, size := range []int{1024, 64 * 1024} {
 		text := strings.Repeat("a", size)
 		payload, _ := json.Marshal(text)
 		messages := []RequestMessage{{Role: "user", Text: text}}
@@ -20,9 +20,20 @@ func TestStructuredRequestUsesExistingBudgetWithoutReplacingPayload(t *testing.T
 		if string(e.Payload) != string(payload) || e.Truncated || e.Incomplete {
 			t.Fatal("optional metadata changed the payload")
 		}
-		if size == 1024 && (len(e.RequestMessages) != 1 || e.RequestMessages[0].Text != text) || size != 1024 && len(e.RequestMessages) != 0 {
-			t.Fatal("structured request was not copied or budgeted")
+		if len(e.RequestMessages) != 1 || e.RequestMessages[0].Text != text {
+			t.Fatal("structured request was not retained and copied")
 		}
+	}
+}
+
+func TestInvalidPayloadRemainsIncomplete(t *testing.T) {
+	s := Subscribe()
+	defer s.Close()
+	Publish(Event{Component: "worker", CallID: "call", Type: "request", Time: time.Now(),
+		Payload: json.RawMessage(`{"unfinished":`), RequestMessages: []RequestMessage{{Role: "user", Text: "not a complete observation"}}})
+	e := (<-s.Events).Event
+	if len(e.Payload) != 0 || len(e.RequestMessages) != 0 || !e.Incomplete || e.Truncated {
+		t.Fatal("malformed payload did not retain its actual loss indicator")
 	}
 }
 

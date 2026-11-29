@@ -32,7 +32,9 @@ type clientSocket struct {
 	pending      map[string]chan clientMCPResult
 	monitor      *monitorSubscription
 	writeMu      sync.Mutex
-	writeWaiters atomic.Int64
+	writeWaiters int
+	writeActive  bool
+	writeChanged chan struct{}
 }
 
 func (s *Server) registerClientSocketRoutes() {
@@ -179,34 +181,79 @@ func (s *clientSockets) handleFrame(c *clientSocket, frame json.RawMessage) {
 }
 
 func (c *clientSocket) write(ctx context.Context, value any) error {
-	c.writeWaiters.Add(1)
+	if err := c.acquireWriter(ctx, false); err != nil {
+		return err
+	}
+	defer c.releaseWriter()
+	frame, err := encodeClientFrame(value)
+	if err != nil {
+		return err
+	}
+	return c.writeFrame(ctx, frame)
+}
+
+func (c *clientSocket) acquireWriter(ctx context.Context, monitor bool) error {
 	c.writeMu.Lock()
-	c.writeWaiters.Add(-1)
 	defer c.writeMu.Unlock()
-	return c.writeLocked(ctx, value)
+	if !monitor {
+		c.writeWaiters++
+		defer func() {
+			c.writeWaiters--
+			if !c.writeActive {
+				c.notifyWriters()
+			}
+		}()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		if !c.writeActive && (!monitor || c.writeWaiters == 0) {
+			c.writeActive = true
+			return nil
+		}
+		if c.writeChanged == nil {
+			c.writeChanged = make(chan struct{})
+		}
+		changed := c.writeChanged
+		c.writeMu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-c.ctx.Done():
+		case <-changed:
+		}
+		c.writeMu.Lock()
+	}
 }
 
-// A monitor event is admitted only when no other writer is active or waiting.
-// Once admitted it shares the socket: an in-progress frame cannot be preempted.
-func (c *clientSocket) tryMonitorWrite(value any) (bool, error) {
-	if c.writeWaiters.Load() != 0 || !c.writeMu.TryLock() {
-		return false, nil
-	}
-	defer c.writeMu.Unlock()
-	if c.writeWaiters.Load() != 0 {
-		return false, nil
-	}
-	return true, c.writeLocked(c.ctx, value)
+func (c *clientSocket) releaseWriter() {
+	c.writeMu.Lock()
+	c.writeActive = false
+	c.notifyWriters()
+	c.writeMu.Unlock()
 }
 
-func (c *clientSocket) writeLocked(ctx context.Context, value any) error {
+func (c *clientSocket) notifyWriters() {
+	if c.writeChanged != nil {
+		close(c.writeChanged)
+		c.writeChanged = nil
+	}
+}
+
+func encodeClientFrame(value any) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(value); err != nil {
-		return err
+		return nil, err
 	}
-	frame := buf.Bytes()[:buf.Len()-1]
+	return buf.Bytes()[:buf.Len()-1], nil
+}
+
+func (c *clientSocket) writeFrame(ctx context.Context, frame []byte) error {
 	if int64(len(frame)) > c.maxBytes {
 		return errClientFrameTooLarge
 	}

@@ -1,4 +1,4 @@
-// Package modelmonitor provides a bounded, live-only process-local event feed.
+// Package modelmonitor provides a live-only process-local event feed.
 package modelmonitor
 
 import (
@@ -24,13 +24,12 @@ type Event struct {
 	RequestSpans      []RequestSpan    `json:"request_spans,omitempty"`
 }
 
-// Bound memory even when callers supply an unexpectedly large payload.
-const maxPayload = 32 * 1024
-const queueSize = 32
-
 type Subscription struct {
-	Events                 chan Item
-	Gap                    chan struct{}
+	Events                 <-chan Item
+	events                 chan Item
+	wake                   chan struct{}
+	done                   chan struct{}
+	queue                  []Item
 	includeOpenCodeContext bool
 }
 
@@ -87,12 +86,14 @@ func SubscribeWithOpenCodeContext() *Subscription {
 }
 
 func subscribe(include bool) *Subscription {
-	s := &Subscription{Events: make(chan Item, queueSize), Gap: make(chan struct{}), includeOpenCodeContext: include}
+	events := make(chan Item, 1)
+	s := &Subscription{Events: events, events: events, wake: make(chan struct{}, 1), done: make(chan struct{}), includeOpenCodeContext: include}
 	registry.Lock()
 	registry.subs[s] = struct{}{}
 	advanceGeneration()
 	count.Add(1)
 	registry.Unlock()
+	go s.deliver()
 	return s
 }
 
@@ -102,8 +103,47 @@ func (s *Subscription) Close() {
 		delete(registry.subs, s)
 		advanceGeneration()
 		count.Add(-1)
+		s.queue = nil
+		close(s.done)
 	}
 	registry.Unlock()
+}
+
+func (s *Subscription) deliver() {
+	defer close(s.events)
+	for {
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+		registry.Lock()
+		if len(s.queue) == 0 {
+			registry.Unlock()
+			select {
+			case <-s.done:
+				return
+			case <-s.wake:
+				continue
+			}
+		}
+		item := s.queue[0]
+		registry.Unlock()
+		select {
+		case <-s.done:
+			return
+		case s.events <- item:
+		}
+		registry.Lock()
+		if len(s.queue) != 0 {
+			s.queue[0] = Item{}
+			s.queue = s.queue[1:]
+			if len(s.queue) == 0 {
+				s.queue = nil
+			}
+		}
+		registry.Unlock()
+	}
 }
 
 func Publish(e Event) {
@@ -143,16 +183,13 @@ func publish(generation uint64, fenced bool, e Event) {
 	default:
 		return
 	}
-	if len(e.Payload) > maxPayload {
-		e.Payload = nil
-		e.Truncated = true
-	} else if len(e.Payload) > 0 && !json.Valid(e.Payload) {
+	if len(e.Payload) > 0 && !json.Valid(e.Payload) {
 		e.Payload = nil
 		e.Incomplete = true
 	} else {
 		e.Payload = append(json.RawMessage(nil), e.Payload...)
 	}
-	boundConversation(&e)
+	validateConversation(&e)
 	registry.Lock()
 	defer registry.Unlock()
 	if fenced && generation != registry.generation {
@@ -168,15 +205,17 @@ func enqueue(item Item) {
 		if !item.Gap && item.Event.Component == "opencode_context" && !s.includeOpenCodeContext {
 			continue
 		}
+		if len(s.queue) == 0 {
+			select {
+			case s.events <- item:
+				continue
+			default:
+			}
+		}
+		s.queue = append(s.queue, item)
 		select {
-		case s.Events <- item:
+		case s.wake <- struct{}{}:
 		default:
-			// Counts evictions, not an estimate of the queued events abandoned.
-			diagnostics.Record("source", "queue_overflow_eviction", item.Event.CallID, item.Event.Type, 0)
-			delete(registry.subs, s)
-			advanceGeneration()
-			count.Add(-1)
-			close(s.Gap)
 		}
 	}
 }
