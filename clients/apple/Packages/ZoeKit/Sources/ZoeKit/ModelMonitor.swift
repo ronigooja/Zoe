@@ -782,10 +782,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
             await receiveChunk(frame, id: id)
             return
         }
-        if reassembly != nil {
-            let replacesPartial = frame.type == "gap"
-            discardChunks(id: id, marker: !replacesPartial)
-        }
+        if reassembly != nil { discardChunks(id: id) }
         await process(frame, id: id)
     }
 
@@ -809,9 +806,8 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
         await process(whole, id: id)
     }
 
-    private func discardChunks(id: String, malformed: Bool = false, marker: Bool = true) {
+    private func discardChunks(id: String, malformed: Bool = false) {
         reassembly = nil
-        guard marker else { return }
         if malformed { diagnose(.invalidEventChunks, subscriptionID: id) }
         emit(.gap(reason: malformed ? "invalid_event_chunks" : nil))
     }
