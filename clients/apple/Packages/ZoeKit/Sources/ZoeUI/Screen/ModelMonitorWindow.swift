@@ -531,6 +531,21 @@ private struct ModelMonitorEventRow: View {
                     .accessibilityLabel(uiFormat("Call ID %@", event.callID))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if event.model != nil || event.reasoningEffort != nil {
+                HStack(spacing: 6) {
+                    if let model = event.model {
+                        Text(model).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    if let effort = event.reasoningEffort {
+                        Text(uiFormat("Effort: %@", effort)).font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             payload
         }
         .padding(8)

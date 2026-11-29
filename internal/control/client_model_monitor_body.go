@@ -94,7 +94,7 @@ func (b monitorRequestBaselines) repeated(update monitorRequestUpdate, start boo
 
 func monitorOpenCodeText(payload json.RawMessage) (string, bool) {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(payload, &fields) != nil || len(fields) != 1 {
+	if json.Unmarshal(payload, &fields) != nil {
 		return "", false
 	}
 	return monitorBodyString(fields["text"])
@@ -113,6 +113,16 @@ func monitorTextBody(text string) json.RawMessage {
 	return body
 }
 
+func replaceMonitorOpenCodeText(payload json.RawMessage, text string) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil || fields == nil {
+		return payload
+	}
+	fields["text"], _ = json.Marshal(text)
+	body, _ := json.Marshal(fields)
+	return body
+}
+
 func trimMonitorSpans(event *modelmonitor.Event, text string, skip int) {
 	offset := event.RequestSpans[skip-1].End
 	tail := text[offset:]
@@ -126,7 +136,7 @@ func trimMonitorSpans(event *modelmonitor.Event, text string, skip int) {
 		spans[i].Start -= offset
 		spans[i].End -= offset
 	}
-	event.Payload = monitorTextBody(text[offset:])
+	event.Payload = replaceMonitorOpenCodeText(event.Payload, text[offset:])
 	event.RequestSpans = spans
 }
 
@@ -139,7 +149,7 @@ func monitorMessageBody(event *modelmonitor.Event) func(skip int) json.RawMessag
 			return nil
 		}
 		return func(skip int) json.RawMessage {
-			return monitorTextBody(openCodeMessageText(messages[skip:]))
+			return replaceMonitorOpenCodeText(event.Payload, openCodeMessageText(messages[skip:]))
 		}
 	case "register", "compact", "steward", "ui_controller", "task_summary":
 		var fields map[string]json.RawMessage

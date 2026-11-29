@@ -55,6 +55,10 @@ func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
 	} {
 		in.CallID = strings.Repeat("0", 31) + strconv.Itoa(i+1)
 		in.Text, in.Truncated = tc.text, tc.truncate
+		setting := strconv.Itoa(i + 1)
+		in.RequestSettings = &openCodeRequestSettings{Model: "model-" + setting,
+			Tools:   []any{map[string]any{"name": "code_mode_" + setting, "headers": map[string]any{"X-Custom": "private-header"}}},
+			Options: map[string]any{"reasoning": map[string]any{"effort": "high"}, "seed": json.Number(setting)}}
 		in.RequestSpans = []modelmonitor.RequestSpan{{Role: "user", Start: len("user:\n"), End: len(repeated), Complete: true}}
 		if tc.truncate {
 			in.RequestSpans = append(in.RequestSpans, modelmonitor.RequestSpan{Role: "tool_result", Start: len(repeated) + len("\n\nTool result:\n"), End: len(tc.text)})
@@ -72,16 +76,33 @@ func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
 			Delta    json.RawMessage `json:"request_delta"`
 			Messages json.RawMessage `json:"request_messages"`
 		}
-		var payload map[string]string
+		var payload map[string]json.RawMessage
 		if string(f["type"]) != `"event"` || string(f["sequence"]) != strconv.Itoa(i+1) || json.Unmarshal(f["event"], &e) != nil ||
-			json.Unmarshal(e.Payload, &payload) != nil || payload["text"] != tc.want || e.Truncated != tc.truncate || len(e.Delta) != 0 || len(e.Messages) != 0 {
+			json.Unmarshal(e.Payload, &payload) != nil || e.Truncated != tc.truncate || len(e.Delta) != 0 || len(e.Messages) != 0 {
 			t.Fatalf("unexpected request body for event %d", i+1)
+		}
+		if text, ok := monitorBodyString(payload["text"]); !ok || text != tc.want || string(payload["model"]) != `"model-`+setting+`"` ||
+			string(payload["tools"]) != `[{"headers":"[redacted]","name":"code_mode_`+setting+`"}]` ||
+			string(payload["options"]) != `{"reasoning":{"effort":"high"},"seed":`+setting+`}` {
+			t.Fatalf("missing or unfiltered request settings for event %d", i+1)
 		}
 		if tc.truncate {
 			want := modelmonitor.RequestSpan{Role: "tool_result", Start: len("Tool result:\n"), End: len(tail)}
 			if len(e.RequestSpans) != 1 || e.RequestSpans[0] != want || bytes.Contains(f["event"], []byte("旧内容")) {
 				t.Fatal("repeated content leaked or the partial span was not rebased")
 			}
+		}
+	}
+}
+
+func TestOpenCodeObservationPathIsExact(t *testing.T) {
+	const prefix = "/runner/v1/opencode/sessions/"
+	if !isOpenCodeObservationPath(prefix + "session/model-observation") {
+		t.Fatal("OpenCode observation must not use the general HTTP body limit")
+	}
+	for _, path := range []string{prefix + "/model-observation", prefix + "s/extra/model-observation", prefix + "s/model-observation/", "/runner/v1/runs/s/model-observation"} {
+		if isOpenCodeObservationPath(path) {
+			t.Fatalf("unexpected HTTP body limit exception: %s", path)
 		}
 	}
 }
@@ -108,7 +129,7 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 		t.Fatalf("GET: %d", w.Code)
 	}
 	var caps map[string]json.RawMessage
-	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["supports_sparse_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" || string(caps["supports_fresh_model_conversation"]) != "true" {
+	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["supports_sparse_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" || string(caps["supports_fresh_model_conversation"]) != "true" || string(caps["supports_request_settings"]) != "true" {
 		t.Fatal("GET did not advertise request spans separately")
 	}
 	var in openCodeObservation

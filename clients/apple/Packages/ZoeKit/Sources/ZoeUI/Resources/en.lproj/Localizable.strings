@@ -91,6 +91,7 @@
 "Copy" = "Copy";
 "Copied" = "Copied";
 "Call ID %@" = "Call ID %@";
+"Effort: %@" = "Effort: %@";
 "%d new · Jump to latest" = "%d new · Jump to latest";
 "Jump to latest" = "Jump to latest";
 "Model Monitor · %@" = "Model Monitor · %@";

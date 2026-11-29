@@ -636,6 +636,10 @@ func decodeJSON(r *http.Request, dst any) error {
 func requestLimit(config limits.Set, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
+			if r.Method == http.MethodPost && isOpenCodeObservationPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			limit := config.Int64("http_request_max_bytes")
 			if r.Method == http.MethodPost && r.URL.Path == "/runner/v1/voice/calls" {
 				// The voice limit is on the decoded SDP; JSON can use six bytes
@@ -650,6 +654,12 @@ func requestLimit(config limits.Set, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isOpenCodeObservationPath(path string) bool {
+	sessionPath, ok := strings.CutPrefix(path, "/runner/v1/opencode/sessions/")
+	session, suffix, found := strings.Cut(sessionPath, "/")
+	return ok && found && session != "" && suffix == "model-observation"
 }
 
 func jsonMarshal(v any) ([]byte, error)   { return json.Marshal(v) }

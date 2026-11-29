@@ -107,12 +107,72 @@ public struct ModelMonitorEvent: Equatable, Sendable {
 
     /// Readable full view. Span-backed requests render block by block; other payloads use the generic renderer. Copy still uses `formattedPayload`.
     public func readableText(embeddedJSON: Bool) -> String {
+        let body = bodyText(embeddedJSON: embeddedJSON)
+        guard let structure = requestStructure else { return body }
+        let rendered = ModelMonitorPayloadText.render(structure, embeddedJSON: embeddedJSON)
+        return body.isEmpty ? rendered : body + "\n\n" + rendered
+    }
+
+    private func bodyText(embeddedJSON: Bool) -> String {
         if let spans = requestSpans, let text = payloadText {
             return ModelMonitorPayloadText.renderSpans(text, spans, embeddedJSON: embeddedJSON)
         }
-        guard let payload else { return "" }
+        guard let shown = displayPayload else { return "" }
         let literal = kind == .request && (truncated || incomplete)
-        return ModelMonitorPayloadText.render(payload, embeddedJSON: embeddedJSON && !literal)
+        return ModelMonitorPayloadText.render(shown, embeddedJSON: embeddedJSON && !literal)
+    }
+
+    private var requestContext: Bool { component == "opencode_context" && kind == .request }
+
+    private var displayPayload: JSONValue? {
+        guard requestContext, case let .object(object)? = payload else { return payload }
+        let hasStructure = Self.requestStructureKeys.contains { object[$0] != nil }
+        let rest = object.filter { key, value in
+            !Self.requestMetadataKeys.contains(key) && !(key == "text" && value == .string("") && hasStructure)
+        }
+        return rest.isEmpty ? nil : .object(rest)
+    }
+
+    private var requestStructure: JSONValue? {
+        guard requestContext, case let .object(object)? = payload else { return nil }
+        let fields = object.filter { Self.requestStructureKeys.contains($0.key) }
+        return fields.isEmpty ? nil : .object(fields)
+    }
+
+    public var model: String? {
+        guard requestContext, case let .object(object)? = payload else { return nil }
+        return Self.nonEmptyString(object["model"])
+    }
+
+    public var reasoningEffort: String? {
+        guard requestContext, case let .object(object)? = payload, case let .object(options)? = object["options"] else { return nil }
+        for path in Self.reasoningPaths {
+            if let level = Self.nonEmptyString(Self.value(in: options, path: path)) { return level }
+        }
+        return nil
+    }
+
+    private static let requestMetadataKeys: Set<String> = ["model", "tools", "options"]
+    private static let requestStructureKeys: Set<String> = ["tools", "options"]
+    private static let reasoningPaths: [[String]] = [
+        ["thinking_level"], ["thinkingLevel"],
+        ["generation_config", "thinkingConfig", "thinkingLevel"], ["generationConfig", "thinkingConfig", "thinkingLevel"],
+        ["reasoning_effort"], ["reasoning", "effort"],
+        ["output_config", "effort"], ["outputConfig", "effort"],
+    ]
+
+    private static func value(in object: [String: JSONValue], path: [String]) -> JSONValue? {
+        var current: JSONValue = .object(object)
+        for key in path {
+            guard case let .object(next) = current, let value = next[key] else { return nil }
+            current = value
+        }
+        return current
+    }
+
+    private static func nonEmptyString(_ value: JSONValue?) -> String? {
+        guard case let .string(text)? = value, text != "[redacted]", !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
     }
 
     /// Complete pretty-printed payload. Display code decides what to preview; this value is never clipped.

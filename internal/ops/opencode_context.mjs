@@ -4,11 +4,47 @@ import { readFile } from "node:fs/promises"
 const encoder = new TextEncoder()
 const roles = new Set(["system", "developer", "user", "assistant", "tool", "function"])
 const attachmentTypes = new Set(["image", "image_url", "input_image", "input_file", "file", "input_audio"])
+const generationKeys = ["temperature", "top_p", "top_k", "min_p", "typical_p", "top_a", "max_tokens",
+  "max_completion_tokens", "max_output_tokens", "max_tokens_to_sample", "min_tokens", "n", "seed", "stop", "stop_sequences",
+  "stream", "stream_options", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "logprobs",
+  "top_logprobs", "tool_choice", "parallel_tool_calls", "response_format", "text", "verbosity", "reasoning_effort",
+  "reasoning", "thinking", "thinking_budget", "thinkingBudget", "thinking_level", "thinkingLevel", "enable_thinking",
+  "generation_config", "generationConfig", "inference_config", "inferenceConfig", "output_config", "outputConfig", "tool_config", "toolConfig",
+  "functions", "function_call", "service_tier", "truncation", "include",
+  "modalities", "prediction", "audio", "stop_token_ids", "min_length", "max_length", "length_penalty", "repetition_penalty_range"]
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value)
+const privateKey = /^(?:headers|(?:x[_-])?api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret|authorization|proxy-authorization|cookie|set-cookie)$/i
+const endpointKeys = /^(?:url|server[_-]?url|endpoint|base[_-]?url)$/i
 
 // Match the Worker monitor's credential filtering before text leaves OpenCode.
 export function clean(text, secrets) {
   for (const secret of secrets) if (secret) text = text.split(secret).join("[redacted]")
   return text.replace(/(bearer\s+|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\b["'\s]*[:=]["'\s]*)[^\s"',;]+|\b(?:sk|ghp|github_pat)_[a-z0-9_-]{8,}\b|\bsk-[a-z0-9_-]{8,}\b/gi, "[redacted]")
+}
+
+function cleanValue(value, secrets) {
+  if (typeof value === "string") return clean(value, secrets)
+  if (Array.isArray(value)) return value.map(item => cleanValue(item, secrets))
+  if (!object(value)) return typeof value === "number" && secrets.includes(String(value)) ? "[redacted]" : value
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    if (endpointKeys.test(key) && typeof item === "string") {
+      try {
+        const url = new URL(item)
+        if (url.username || url.password || url.search || url.hash) item = "[redacted]"
+      } catch {}
+    }
+    return [clean(key, secrets), privateKey.test(key) ? "[redacted]" : cleanValue(item, secrets)]
+  }))
+}
+
+export function requestSettings(body, secrets) {
+  if (!object(body)) return undefined
+  const options = Object.fromEntries(generationKeys.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]))
+  const fields = {}
+  if (typeof body.model === "string" && body.model !== "") fields.model = body.model
+  if (Array.isArray(body.tools)) fields.tools = body.tools
+  if (Object.keys(options).length) fields.options = options
+  return Object.keys(fields).length ? cleanValue(fields, secrets) : undefined
 }
 
 function textOf(value) {
@@ -344,13 +380,14 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation } = value
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings } = value
         return generation && boot && run_id && attempt_id && fence ? {
           fields: { generation, boot, run_id, attempt_id, fence },
           conversationMetadata: conversation_metadata === true,
           requestSpans: supports_request_spans === true,
           sparseRequestSpans: supports_sparse_request_spans === true,
           freshConversation: supports_fresh_model_conversation === true,
+          requestSettings: supports_request_settings === true,
         } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
@@ -372,7 +409,7 @@ export default {
       })
       uploads.set(session, pending)
     }
-    function publish(call, type, value, incomplete = false, blocks) {
+    function publish(call, type, value, incomplete = false, blocks, settings) {
       if (!call || stop.signal.aborted) return
       const text = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
       const metadata = call.lease.conversationMetadata
@@ -382,6 +419,7 @@ export default {
         if (incomplete) body.incomplete = true
       }
       if (type === "request" && call.firstPrimary && call.lease.freshConversation) body.first_primary_send = true
+      if (settings) body.request_settings = settings
       if ((call.lease.requestSpans || call.lease.sparseRequestSpans) && type === "request" && blocks) {
         const spans = requestSpans(blocks, text, secrets, call.lease.sparseRequestSpans)
         if (spans) body.request_spans = spans
@@ -399,8 +437,10 @@ export default {
     function startCall(session, kind, lease, firstPrimary) {
       return { id: id(), lease, session, conversation: conversationID(session, kind), firstPrimary }
     }
-    function publishRequest(call, captured) {
-      publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks)
+    function publishRequest(call, body) {
+      const captured = object(body) ? requestCapture(body) : undefined
+      publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
+        call.lease.requestSettings ? requestSettings(body, secrets) : undefined)
     }
     await ctx.session.hook("http.request", event => {
       try {
@@ -416,7 +456,7 @@ export default {
           let body = "", value
           try {
             const complete = stream && await readBody(stream, signal, text => { body += text }, true)
-            if (complete) value = requestCapture(JSON.parse(body))
+            if (complete) value = JSON.parse(body)
           } catch {}
           publishRequest(call, value)
           return call
@@ -459,7 +499,7 @@ export default {
           if (!active) return
           const call = startCall(session, event.kind, active, firstPrimary)
           let value
-          try { value = requestCapture(JSON.parse(frame)) } catch {}
+          try { value = JSON.parse(frame) } catch {}
           publishRequest(call, value)
           return call
         }).catch(() => undefined)

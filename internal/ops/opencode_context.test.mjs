@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import plugin, { clean, readResponse, requestCapture, requestSpans, requestText, responseText } from "./opencode_context.mjs"
+import plugin, { clean, readResponse, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
 
 test("uses the actual request text in order without protocol fields", () => {
   const text = requestText({
@@ -17,6 +17,22 @@ test("uses the actual request text in order without protocol fields", () => {
   })
   assert.equal(text, 'system:\nexact system\n  text\n\nuser:\nremember?\n\nTool call:\nlookup\n{"q":"a"}\n\ntool:\nactual result')
   assert.match(requestText({ previous_response_id: "opaque", input: "next" }), /earlier context.*\n\nuser:\nnext/s)
+})
+
+test("captures request settings structurally without exporting credentials or envelopes", () => {
+  const tools = [{ type: "function", function: { name: "code_mode", description: "Run code: fixture-secret", parameters: {
+    type: "object", properties: { code: { type: "string" } }, required: ["code"],
+  } } }, { type: "mcp", headers: { Authorization: "raw-auth", "X-Custom": "raw-header" },
+    server_url: "https://user:password@example.invalid?token=opaque", "x-api-key": "raw-key", client_secret: "raw-secret" }]
+  const settings = requestSettings({ model: "fixture-model", messages: [], tools, max_tokens: 4000, stream: false,
+    reasoning: { effort: "high" }, temperature: 0, previous_response_id: "opaque-ref", api_key: "top-secret" }, ["fixture-secret"])
+  assert.deepEqual(settings, {
+    model: "fixture-model", tools: [{ ...tools[0], function: { ...tools[0].function, description: "Run code: [redacted]" } },
+      { type: "mcp", headers: "[redacted]", server_url: "[redacted]", "x-api-key": "[redacted]", client_secret: "[redacted]" }],
+    options: { max_tokens: 4000, stream: false, reasoning: { effort: "high" }, temperature: 0 },
+  })
+  assert.deepEqual(requestSettings({ tools: [], model: "fixture-model" }, []), { tools: [], model: "fixture-model" })
+  assert.equal(requestSettings({ input: "message", model: "" }, []), undefined)
 })
 
 test("decodes real SSE text and tool deltas without duplicating them", async () => {
@@ -208,16 +224,16 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     process.env.ZOE_OPENCODE_OBSERVATION_URL = "https://example.invalid"
     process.env.ZOE_RUNNER_TOKEN_FILE = token
     const hooks = new Map(), sent = []
-    let deliver, count = 2, supportSpans = true, supportFresh = true
+    let deliver, count = 2, supportSpans = true, supportFresh = true, supportSettings = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}) })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(supportSettings ? { supports_request_settings: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
     }
     cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) } })
-    const body = '{"messages":[{"role":"user","content":"question"}]}'
+    const body = '{"messages":[{"role":"user","content":"question"}],"model":"wire-model","tools":[{"name":"code_mode"}],"reasoning_effort":"low"}'
     const output = '{"choices":[{"message":{"role":"assistant","content":"answer"}}]}'
     const request = new Request("https://example.invalid/v1/chat/completions", { method: "POST", body })
     const response = new Response(output)
@@ -235,12 +251,14 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.deepEqual(input.request_spans, [{ role: "user", start: 6, end: 14, complete: true }])
     assert.equal(input.request_messages, undefined)
     assert.equal(reply.request_spans, undefined)
+    assert.deepEqual(input.request_settings, { model: "wire-model", tools: [{ name: "code_mode" }], options: { reasoning_effort: "low" } })
+    assert.equal(reply.request_settings, undefined)
     assert.equal(await request.text(), body)
     assert.equal(await response.text(), output)
 
     count = 4
     const continuation = new Promise(resolve => { deliver = resolve })
-    const frame = JSON.stringify({ type: "response.create", previous_response_id: "res_fixture", input: "follow-up" })
+    const frame = JSON.stringify({ type: "response.create", previous_response_id: "res_fixture", input: "follow-up", model: "ws-model", reasoning: { effort: "high" }, tools: [] })
     hooks.get("experimental.ws.send")({ ...event, frame })
     hooks.get("experimental.ws.receive")({ ...event, frame: JSON.stringify({ type: "response.completed", response: { output: [] } }) })
     const [, , delta, deltaReply] = await Promise.race([continuation, new Promise((_, reject) => {
@@ -256,12 +274,14 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.equal(delta.request_spans, undefined)
     assert.match(delta.text, /references earlier context.*follow-up/s)
     assert.doesNotMatch(delta.text, /res_fixture/)
+    assert.deepEqual(delta.request_settings, { model: "ws-model", tools: [], options: { reasoning: { effort: "high" } } })
 
     supportSpans = false
     supportFresh = false
+    supportSettings = false
     count = 5
     const legacy = new Promise(resolve => { deliver = resolve })
-    hooks.get("experimental.ws.send")({ ...event, sessionID: "old-server-session", frame: JSON.stringify({ input: "question" }) })
+    hooks.get("experimental.ws.send")({ ...event, sessionID: "old-server-session", frame: JSON.stringify({ input: "question", model: "old-model" }) })
     const [, , , , legacyInput] = await Promise.race([legacy, new Promise((_, reject) => {
       clearTimeout(timer)
       timer = setTimeout(() => reject(new Error("legacy request timed out")), 2000)
@@ -269,6 +289,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.equal(legacyInput.text, input.text)
     assert.equal(legacyInput.request_spans, undefined)
     assert.equal(legacyInput.first_primary_send, undefined)
+    assert.equal(legacyInput.request_settings, undefined)
     assert.deepEqual(legacyInput.request_messages, [{ role: "user", text: "question" }])
 
     supportSpans = true

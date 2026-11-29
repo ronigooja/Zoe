@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -29,9 +30,18 @@ type openCodeObservation struct {
 	Incomplete        bool                          `json:"incomplete,omitempty"`
 	RequestMessages   []modelmonitor.RequestMessage `json:"request_messages,omitempty"`
 	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
+	RequestSettings   *openCodeRequestSettings      `json:"request_settings,omitempty"`
+}
+
+type openCodeRequestSettings struct {
+	Model   string         `json:"model"`
+	Tools   []any          `json:"tools"`
+	Options map[string]any `json:"options"`
 }
 
 var openCodeObservationID = regexp.MustCompile(`^(?:[a-f0-9]{32}|[a-f0-9]{64})$`)
+var openCodeCredentialKey = regexp.MustCompile(`(?i)^(?:headers|(?:x[_-])?api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret|authorization|proxy-authorization|cookie|set-cookie)$`)
+var openCodeEndpointKey = regexp.MustCompile(`(?i)^(?:url|server[_-]?url|endpoint|base[_-]?url)$`)
 
 func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Request) {
 	var in openCodeObservation
@@ -54,6 +64,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	if r.Method == http.MethodPost {
 		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
+		d.UseNumber()
 		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
 			reject("invalid_json", "invalid request", http.StatusBadRequest)
 			return
@@ -81,7 +92,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -93,7 +104,8 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	originalText := in.Text
-	for _, secret := range []string{s.cfg.RunnerToken, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")} {
+	secrets := []string{s.cfg.RunnerToken, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")}
+	for _, secret := range secrets {
 		if secret != "" {
 			in.Text = strings.ReplaceAll(in.Text, secret, "[redacted]")
 			for i := range in.RequestMessages {
@@ -110,7 +122,19 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	if in.Text != originalText {
 		in.RequestSpans = nil
 	}
-	payload, _ := json.Marshal(map[string]any{"text": in.Text})
+	body := map[string]any{"text": in.Text}
+	if settings := in.RequestSettings; in.Type == "request" && settings != nil {
+		if settings.Model != "" {
+			body["model"] = cleanOpenCodeSetting(settings.Model, secrets)
+		}
+		if settings.Tools != nil {
+			body["tools"] = cleanOpenCodeSetting(settings.Tools, secrets)
+		}
+		if settings.Options != nil {
+			body["options"] = cleanOpenCodeSetting(settings.Options, secrets)
+		}
+	}
+	payload, _ := json.Marshal(body)
 	if !matchesOpenCodeText(in.Text, in.RequestMessages) {
 		in.RequestMessages = nil
 	}
@@ -121,6 +145,45 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	modelmonitor.PublishOpenCodeFor(in.Generation, assignment, in.FirstPrimarySend, modelmonitor.Event{CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
 		ConversationID: in.ConversationID, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func cleanOpenCodeSetting(value any, secrets []string) any {
+	switch value := value.(type) {
+	case string:
+		for _, secret := range secrets {
+			if secret != "" {
+				value = strings.ReplaceAll(value, secret, "[redacted]")
+			}
+		}
+		return modelObservationCredential.ReplaceAllString(value, "[redacted]")
+	case json.Number:
+		for _, secret := range secrets {
+			if string(value) == secret {
+				return "[redacted]"
+			}
+		}
+		return value
+	case []any:
+		for i, item := range value {
+			value[i] = cleanOpenCodeSetting(item, secrets)
+		}
+		return value
+	case map[string]any:
+		fields := make(map[string]any, len(value))
+		for key, item := range value {
+			if openCodeCredentialKey.MatchString(key) {
+				item = "[redacted]"
+			} else if endpoint, ok := item.(string); ok && openCodeEndpointKey.MatchString(key) {
+				if u, err := url.Parse(endpoint); err == nil && (u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "") {
+					item = "[redacted]"
+				}
+			}
+			fields[cleanOpenCodeSetting(key, secrets).(string)] = cleanOpenCodeSetting(item, secrets)
+		}
+		return fields
+	default:
+		return value
+	}
 }
 
 func matchesOpenCodeText(text string, messages []modelmonitor.RequestMessage) bool {
