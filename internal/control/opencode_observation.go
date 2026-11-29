@@ -25,6 +25,7 @@ type openCodeObservation struct {
 	Truncated         bool                          `json:"truncated"`
 	ConversationID    string                        `json:"conversation_id,omitempty"`
 	ConversationStart bool                          `json:"conversation_start,omitempty"`
+	FirstPrimarySend  bool                          `json:"first_primary_send,omitempty"`
 	Incomplete        bool                          `json:"incomplete,omitempty"`
 	RequestMessages   []modelmonitor.RequestMessage `json:"request_messages,omitempty"`
 	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
@@ -50,6 +51,16 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		reject("assignment_mismatch", "assignment mismatch", http.StatusConflict)
 		return
 	}
+	if r.Method == http.MethodPost {
+		d := json.NewDecoder(r.Body)
+		d.DisallowUnknownFields()
+		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+			reject("invalid_json", "invalid request", http.StatusBadRequest)
+			return
+		}
+		s.openCodeFreshMu.Lock()
+		defer s.openCodeFreshMu.Unlock()
+	}
 	rows, err := s.store.DB().QueryContext(r.Context(), `SELECT r.id,r.attempt_id,r.fence,r.runner_id FROM runs r
 		WHERE r.runtime_session_id=? AND r.harness='opencode' AND r.status IN ('dispatching','active','uncertain')
 		AND r.desired_control='run' AND r.stopped_at IS NULL
@@ -70,13 +81,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true})
-		return
-	}
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
-		reject("invalid_json", "invalid request", http.StatusBadRequest)
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_fresh_model_conversation": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -111,10 +116,10 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	}
 	if !openCodeObservationID.MatchString(in.ConversationID) {
 		in.ConversationID = ""
-		in.ConversationStart = false
 	}
-	modelmonitor.PublishFor(in.Generation, modelmonitor.Event{Component: "opencode_context", CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
-		ConversationID: in.ConversationID, ConversationStart: in.ConversationStart, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans})
+	assignment := modelmonitor.OpenCodeAssignment{RunID: run, AttemptID: attempt, Fence: fence, SessionID: session}
+	modelmonitor.PublishOpenCodeFor(in.Generation, assignment, in.FirstPrimarySend, modelmonitor.Event{CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
+		ConversationID: in.ConversationID, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans})
 	w.WriteHeader(http.StatusNoContent)
 }
 

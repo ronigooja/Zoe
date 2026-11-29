@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ronigooja/Zoe/contracts"
+	"github.com/ronigooja/Zoe/internal/modelmonitor"
 	"github.com/ronigooja/Zoe/internal/profiles"
 )
 
@@ -704,6 +705,8 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bodyHash := sha256.Sum256(canonical)
+	s.openCodeFreshMu.Lock()
+	defer s.openCodeFreshMu.Unlock()
 	tx, err := s.store.DB().BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, err)
@@ -1271,9 +1274,31 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var freshGeneration uint64
+	if observation.Kind == "dispatch_bound" && boundSession == "" && boundHarness == "opencode" && desired == "run" && modelObservationBoot != "" &&
+		(nextRunStatus == "dispatching" || nextRunStatus == "active" || nextRunStatus == "uncertain") {
+		var result struct {
+			FreshModelConversation bool `json:"fresh_model_conversation"`
+		}
+		if json.Unmarshal(observation.Result, &result) == nil && result.FreshModelConversation {
+			freshGeneration = modelmonitor.OpenCodeGeneration()
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		writeError(w, err)
 		return
+	}
+	assignment := modelmonitor.OpenCodeAssignment{RunID: runID, AttemptID: attempt, Fence: fence, SessionID: boundSession}
+	switch observation.Kind {
+	case "dispatch_bound":
+		if freshGeneration != 0 {
+			assignment.SessionID = observation.RuntimeSessionID
+			modelmonitor.ArmOpenCodeFresh(freshGeneration, assignment)
+		} else if boundSession != observation.RuntimeSessionID {
+			modelmonitor.RetireOpenCodeFresh(assignment)
+		}
+	case "session_rotated", "runtime_terminated", "stop_confirmed", "no_effect_terminal", "create_rejected":
+		modelmonitor.RetireOpenCodeFresh(assignment)
 	}
 	writeJSON(w, 200, map[string]string{"status": "recorded"})
 }

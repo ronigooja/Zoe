@@ -35,14 +35,22 @@ type Subscription struct {
 
 // Item is either an event or an in-band source-loss notice.
 type Item struct {
-	Event Event
-	Gap   bool
+	Event        Event
+	Gap          bool
+	GapComponent string
+	GapReason    string
+}
+
+type OpenCodeAssignment struct {
+	RunID, AttemptID, SessionID string
+	Fence                       uint64
 }
 
 var registry = struct {
 	sync.Mutex
-	subs       map[*Subscription]struct{}
-	generation uint64
+	subs          map[*Subscription]struct{}
+	generation    uint64
+	openCodeFresh map[string]OpenCodeAssignment
 }{subs: make(map[*Subscription]struct{})}
 var count atomic.Int64
 
@@ -71,6 +79,7 @@ func OpenCodeGeneration() uint64 {
 }
 
 func advanceGeneration() {
+	registry.openCodeFresh = nil
 	registry.generation++
 	if registry.generation == 0 {
 		registry.generation++
@@ -147,7 +156,7 @@ func (s *Subscription) deliver() {
 }
 
 func Publish(e Event) {
-	publish(0, false, e)
+	publish(0, false, e, OpenCodeAssignment{}, false)
 }
 
 // PublishFor delivers only if membership has not changed since Generation.
@@ -155,11 +164,10 @@ func PublishFor(generation uint64, e Event) {
 	if generation == 0 {
 		return
 	}
-	publish(generation, true, e)
+	publish(generation, true, e, OpenCodeAssignment{}, false)
 }
 
-// GapFor reports source loss to the membership identified by generation.
-func GapFor(generation uint64) {
+func ArmOpenCodeFresh(generation uint64, assignment OpenCodeAssignment) {
 	if generation == 0 {
 		return
 	}
@@ -168,10 +176,47 @@ func GapFor(generation uint64) {
 	if generation != registry.generation {
 		return
 	}
-	enqueue(Item{Gap: true})
+	if registry.openCodeFresh == nil {
+		registry.openCodeFresh = make(map[string]OpenCodeAssignment)
+	}
+	registry.openCodeFresh[assignment.RunID] = assignment
 }
 
-func publish(generation uint64, fenced bool, e Event) {
+func RetireOpenCodeFresh(assignment OpenCodeAssignment) {
+	registry.Lock()
+	defer registry.Unlock()
+	if current, ok := registry.openCodeFresh[assignment.RunID]; ok && current == assignment {
+		delete(registry.openCodeFresh, assignment.RunID)
+	}
+}
+
+func PublishOpenCodeFor(generation uint64, assignment OpenCodeAssignment, firstPrimarySend bool, e Event) {
+	if generation == 0 {
+		return
+	}
+	e.Component = "opencode_context"
+	e.ConversationStart = false
+	publish(generation, true, e, assignment, firstPrimarySend)
+}
+
+// GapFor reports source loss to the membership identified by generation.
+func GapFor(generation uint64) {
+	GapForComponent(generation, "", "")
+}
+
+func GapForComponent(generation uint64, component, reason string) {
+	if generation == 0 {
+		return
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	if generation != registry.generation {
+		return
+	}
+	enqueue(Item{Gap: true, GapComponent: component, GapReason: reason})
+}
+
+func publish(generation uint64, fenced bool, e Event, assignment OpenCodeAssignment, firstPrimarySend bool) {
 	if !Enabled() {
 		return
 	}
@@ -196,13 +241,23 @@ func publish(generation uint64, fenced bool, e Event) {
 		diagnostics.Record("source", "stale_generation", e.CallID, e.Type, 0)
 		return
 	}
+	if assignment.RunID != "" && e.Type == "request" && (e.ConversationID != "" || firstPrimarySend) {
+		if current, ok := registry.openCodeFresh[assignment.RunID]; ok && current == assignment {
+			delete(registry.openCodeFresh, assignment.RunID)
+			e.ConversationStart = firstPrimarySend && e.ConversationID != ""
+		}
+	}
 	enqueue(Item{Event: e})
 }
 
 // enqueue runs under registry's lock, preserving event and gap ordering.
 func enqueue(item Item) {
+	component := item.Event.Component
+	if item.Gap {
+		component = item.GapComponent
+	}
 	for s := range registry.subs {
-		if !item.Gap && item.Event.Component == "opencode_context" && !s.includeOpenCodeContext {
+		if component == "opencode_context" && !s.includeOpenCodeContext {
 			continue
 		}
 		if len(s.queue) == 0 {

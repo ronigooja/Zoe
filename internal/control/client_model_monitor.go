@@ -105,9 +105,15 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 	defer m.source.Close()
 	defer clear(m.baselines)
 	var sequence uint64
-	gapFrame, _ := encodeClientFrame(map[string]string{"channel": "model_monitor", "type": "gap", "subscription_id": m.id})
-	sendGap := func() bool {
-		clear(m.baselines)
+	sendGap := func(component, reason string) bool {
+		m.baselines.invalidate(component)
+		gapFrame, _ := encodeClientFrame(struct {
+			Channel        string `json:"channel"`
+			Type           string `json:"type"`
+			SubscriptionID string `json:"subscription_id"`
+			Component      string `json:"component,omitempty"`
+			Reason         string `json:"reason,omitempty"`
+		}{"model_monitor", "gap", m.id, component, reason})
 		if err := c.writeMonitorFrame(ctx, gapFrame); err != nil {
 			if ctx.Err() == nil {
 				diagnostics.Record("writer", "write_failed", m.id, "gap", 0)
@@ -126,7 +132,7 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 				return
 			}
 			if item.Gap {
-				if !sendGap() {
+				if !sendGap(item.GapComponent, item.GapReason) {
 					return
 				}
 				continue
@@ -136,7 +142,7 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 			data, err := encodeClientFrame(frame)
 			if err != nil {
 				diagnostics.Record("writer", "encode_failed", m.id, item.Event.Type, 0)
-				if !sendGap() {
+				if !sendGap("", "") {
 					return
 				}
 				continue

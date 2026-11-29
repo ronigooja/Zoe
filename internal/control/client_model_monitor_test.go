@@ -25,11 +25,11 @@ func TestModelMonitorSubscription(t *testing.T) {
 		t.Fatalf("event: %s", f)
 	}
 	modelmonitor.GapFor(modelmonitor.Generation())
-	if f := readClientSocket(t, c); string(f["type"]) != `"gap"` || string(f["subscription_id"]) != `"sub-1"` {
+	if f := readClientSocket(t, c); string(f["type"]) != `"gap"` || string(f["subscription_id"]) != `"sub-1"` || f["component"] != nil || f["reason"] != nil {
 		t.Fatalf("gap: %s", f)
 	}
 	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "unencodable", Time: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), Type: "response"})
-	if f := readClientSocket(t, c); string(f["type"]) != `"gap"` {
+	if f := readClientSocket(t, c); string(f["type"]) != `"gap"` || f["component"] != nil || f["reason"] != nil {
 		t.Fatalf("unencodable event did not produce a gap: %s", f)
 	}
 	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "call", Time: time.Now().UTC(), Type: "response"})

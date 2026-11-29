@@ -62,6 +62,12 @@ func TestModelObservationAssignmentFence(t *testing.T) {
 		if w.Code != tc.want {
 			t.Fatalf("%+v: status %d", tc, w.Code)
 		}
+		if w.Code == 200 {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(w.Body.Bytes(), &fields) != nil || string(fields["scoped_gap_reason"]) != "true" {
+				t.Fatal("missing scoped gap capability")
+			}
+		}
 	}
 }
 
@@ -115,5 +121,29 @@ func TestModelObservationPostGenerationAndShape(t *testing.T) {
 	in.Text = "read arbitrary output"
 	if code := post(in, "runner"); code != 400 {
 		t.Fatalf("tool shape: %d", code)
+	}
+	for _, tc := range []struct {
+		source, typ, reason string
+		status              int
+	}{
+		{"worker", "gap", "", 204},
+		{"worker_rotation", "gap", "network", 204},
+		{"worker", "gap", "not-allowed", 400},
+		{"worker", "response", "network", 400},
+	} {
+		in.Source, in.Type, in.Reason, in.Text = tc.source, tc.typ, tc.reason, ""
+		if code := post(in, "runner"); code != tc.status {
+			t.Fatalf("%+v: status %d", in, code)
+		}
+		select {
+		case item := <-newSub.Events:
+			if tc.status != 204 || !item.Gap || item.GapComponent != tc.source || item.GapReason != tc.reason {
+				t.Fatalf("unexpected gap: %+v", item)
+			}
+		default:
+			if tc.status == 204 {
+				t.Fatal("missing scoped gap")
+			}
+		}
 	}
 }

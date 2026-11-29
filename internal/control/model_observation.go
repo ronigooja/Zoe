@@ -34,6 +34,7 @@ type modelObservation struct {
 	CallID            string `json:"call_id"`
 	Type              string `json:"type"`
 	Source            string `json:"source"`
+	Reason            string `json:"reason,omitempty"`
 	Text              string `json:"text,omitempty"`
 	Truncated         bool   `json:"truncated,omitempty"`
 	ConversationStart bool   `json:"conversation_start,omitempty"`
@@ -42,6 +43,21 @@ type modelObservation struct {
 var modelObservationID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var modelObservationTool = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 var modelObservationCredential = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\s*[:=]\s*["']?)[^\s"',;]+|\b(?:sk|ghp|github_pat)_[A-Za-z0-9_-]{8,}\b|\bsk-[A-Za-z0-9_-]{8,}\b`)
+
+func validModelObservationReason(typ, reason string) bool {
+	if reason == "" {
+		return true
+	}
+	if typ != "gap" {
+		return false
+	}
+	switch reason {
+	case "poll_baseline_unknown", "queue_full", "upload_timeout", "network", "http_rejected":
+		return true
+	default:
+		return false
+	}
+}
 
 func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) {
 	p, ok := RunnerPrincipalFromContext(r.Context())
@@ -92,16 +108,16 @@ func (s *Server) handleModelObservation(w http.ResponseWriter, r *http.Request) 
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "conversation_metadata": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "conversation_metadata": true, "scoped_gap_reason": true})
 		return
 	}
-	if in.Boot == "" || in.Boot != modelObservationBoot || in.Generation == 0 || !modelObservationID.MatchString(in.CallID) || (in.Source != "worker" && in.Source != "worker_rotation") || (in.Type != "request" && in.Type != "response" && in.Type != "tool_call" && in.Type != "gap") || (in.Source == "worker_rotation" && in.Type == "tool_call") || (in.Type == "tool_call" && !modelObservationTool.MatchString(in.Text)) || (in.Type == "gap" && (in.Text != "" || in.Truncated)) {
+	if in.Boot == "" || in.Boot != modelObservationBoot || in.Generation == 0 || !modelObservationID.MatchString(in.CallID) || (in.Source != "worker" && in.Source != "worker_rotation") || (in.Type != "request" && in.Type != "response" && in.Type != "tool_call" && in.Type != "gap") || (in.Source == "worker_rotation" && in.Type == "tool_call") || (in.Type == "tool_call" && !modelObservationTool.MatchString(in.Text)) || (in.Type == "gap" && (in.Text != "" || in.Truncated)) || !validModelObservationReason(in.Type, in.Reason) {
 		diagnostics.Record("ingress", "invalid_observation", r.PathValue("run_id"), in.Type, 400)
 		http.Error(w, "invalid request", 400)
 		return
 	}
 	if in.Type == "gap" {
-		modelmonitor.GapFor(in.Generation)
+		modelmonitor.GapForComponent(in.Generation, in.Source, in.Reason)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

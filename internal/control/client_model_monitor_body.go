@@ -24,6 +24,18 @@ type monitorRequestUpdate struct {
 
 type monitorRequestBaselines map[monitorRequestKey]monitorRequestBaseline
 
+func (b monitorRequestBaselines) invalidate(component string) {
+	if component == "" {
+		clear(b)
+		return
+	}
+	for key := range b {
+		if key.component == component {
+			delete(b, key)
+		}
+	}
+}
+
 func (b monitorRequestBaselines) prepare(event *modelmonitor.Event) monitorRequestUpdate {
 	if b == nil || (event.Type != "request" && event.Type != "error") {
 		return monitorRequestUpdate{}
@@ -164,11 +176,7 @@ func (b monitorRequestBaselines) commit(update monitorRequestUpdate) {
 		return
 	}
 	if key.conversation == "" {
-		for entry := range b {
-			if entry.component == key.component {
-				delete(b, entry)
-			}
-		}
+		b.invalidate(key.component)
 		return
 	}
 	if len(baseline.blocks) == 0 {

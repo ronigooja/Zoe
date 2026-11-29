@@ -131,6 +131,40 @@ func TestModelMonitorRequestBodySourceGap(t *testing.T) {
 	assertMonitorBody(t, readClientSocket(t, c)["event"], monitorTextBody(""), "repeated-content")
 }
 
+func TestModelMonitorScopedGapPreservesOtherBaselines(t *testing.T) {
+	_, base, key := clientSocketFixture(t, nil)
+	c := dialClientSocket(t, base, key, "")
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
+	_ = readClientSocket(t, c)
+	openCode := monitorMessageEvent("conversation", modelmonitor.RequestMessage{Role: "user", Text: "retained-text"})
+	register := monitorClientEvent("register", "conversation", "chat", "retained-instruction", "retained-input")
+	for _, request := range []modelmonitor.Event{openCode, register} {
+		modelmonitor.Publish(request)
+		assertMonitorBody(t, readClientSocket(t, c)["event"], request.Payload)
+	}
+	for _, tc := range []struct {
+		component, reason string
+		wantOpenCode      json.RawMessage
+	}{
+		{"worker_rotation", "network", monitorTextBody("")},
+		{"opencode_context", "", openCode.Payload},
+	} {
+		modelmonitor.GapForComponent(modelmonitor.Generation(), tc.component, tc.reason)
+		f := readClientSocket(t, c)
+		wantReason := ""
+		if tc.reason != "" {
+			wantReason = fmt.Sprintf("%q", tc.reason)
+		}
+		if string(f["type"]) != `"gap"` || string(f["component"]) != fmt.Sprintf("%q", tc.component) || string(f["reason"]) != wantReason || f["sequence"] != nil {
+			t.Fatalf("gap: %s", f)
+		}
+		modelmonitor.Publish(openCode)
+		assertMonitorBody(t, readClientSocket(t, c)["event"], tc.wantOpenCode)
+		modelmonitor.Publish(register)
+		assertMonitorBody(t, readClientSocket(t, c)["event"], json.RawMessage(`{"model":"example-model","options":{"temperature":0},"style":"chat"}`))
+	}
+}
+
 func TestModelMonitorStructuredRequestBodyBoundaries(t *testing.T) {
 	m := monitorSubscription{id: "sub", baselines: make(monitorRequestBaselines)}
 	a := modelmonitor.RequestMessage{Role: "user", Text: "existing-text"}

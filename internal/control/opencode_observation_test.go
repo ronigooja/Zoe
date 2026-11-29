@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ronigooja/Zoe/contracts"
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
@@ -107,7 +108,7 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 		t.Fatalf("GET: %d", w.Code)
 	}
 	var caps map[string]json.RawMessage
-	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" {
+	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" || string(caps["supports_fresh_model_conversation"]) != "true" {
 		t.Fatal("GET did not advertise request spans separately")
 	}
 	var in openCodeObservation
@@ -196,6 +197,99 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	}
 	if code := post().Code; code != 409 {
 		t.Fatalf("stale fence: %d", code)
+	}
+}
+
+func TestOpenCodeFreshBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeClaim string
+		wantStart   bool
+	}{
+		{"one-shot", "", true},
+		{"auxiliary", "auxiliary", true},
+		{"primary before claim", "primary", false},
+		{"membership changed", "membership", false},
+		{"rotated", "rotation", false},
+		{"terminated", "termination", false},
+		{"missing authoritative evidence", "unverified", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, closeStore := taskEntriesTestServer(t)
+			defer closeStore()
+			_, err := s.store.DB().Exec(`INSERT INTO runs(id,task_id,attempt_id,status,desired_control,control_version,fence,runner_id,authorized_device_id,command_id,goal,profile_id,harness,runtime_route_id,model_route_id,role,started_at) VALUES('entry-run','entries-task','attempt','active','run',1,1,'runner','entries-device','cmd','goal','worker','opencode','runtime','model','worker','2026-10-24T12:00:00Z')`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := modelmonitor.SubscribeWithOpenCodeContext()
+			defer sub.Close()
+			const run, attempt = "entry-run", "attempt"
+			record := func(obs contracts.RunnerObservation) {
+				t.Helper()
+				obs.RunID, obs.AttemptID, obs.Fence, obs.ObservationID = run, attempt, 1, obs.Kind
+				r := httptest.NewRequest("POST", "/", bytes.NewReader(raw(obs)))
+				r.SetPathValue("run_id", run)
+				r.Header.Set("Idempotency-Key", obs.ObservationID)
+				r = r.WithContext(context.WithValue(r.Context(), runnerPrincipalKey{}, contracts.RunnerPrincipal{RunnerID: "runner", Scopes: []string{"runner:observe"}}))
+				w := httptest.NewRecorder()
+				s.handleObservation(w, r)
+				if w.Code != 200 {
+					t.Fatalf("%s: status %d: %s", obs.Kind, w.Code, w.Body.String())
+				}
+			}
+			post := func(session string, first bool, conversation string) *httptest.ResponseRecorder {
+				obs := openCodeObservation{Boot: modelObservationBoot, Generation: modelmonitor.OpenCodeGeneration(), RunID: run, AttemptID: attempt, Fence: 1, CallID: strings.Repeat("a", 32), Type: "request", Text: "captured", ConversationID: conversation, ConversationStart: true, FirstPrimarySend: first}
+				r := httptest.NewRequest("POST", "/", bytes.NewReader(raw(obs)))
+				r.SetPathValue("session_id", session)
+				r = r.WithContext(context.WithValue(r.Context(), runnerPrincipalKey{}, contracts.RunnerPrincipal{RunnerID: "runner", Scopes: []string{"runner:control:read"}}))
+				w := httptest.NewRecorder()
+				s.handleOpenCodeObservation(w, r)
+				return w
+			}
+			read := func(w *httptest.ResponseRecorder, wantStart bool) {
+				t.Helper()
+				if w.Code != 204 {
+					t.Fatalf("POST: status %d: %s", w.Code, w.Body.String())
+				}
+				select {
+				case item := <-sub.Events:
+					if item.Event.ConversationStart != wantStart {
+						t.Fatalf("conversation_start: got %v, want %v", item.Event.ConversationStart, wantStart)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing OpenCode event")
+				}
+			}
+			session, conversation := "session", strings.Repeat("b", 64)
+			binding := contracts.RunnerObservation{Kind: "dispatch_bound", RuntimeSessionID: session}
+			if tc.beforeClaim != "unverified" {
+				binding.Result = raw(map[string]bool{"fresh_model_conversation": true})
+			}
+			record(binding)
+			switch tc.beforeClaim {
+			case "auxiliary":
+				read(post(session, false, ""), false)
+			case "primary":
+				read(post(session, false, conversation), false)
+			case "membership":
+				modelmonitor.Subscribe().Close()
+			case "rotation":
+				record(contracts.RunnerObservation{Kind: "session_rotated", RuntimeSessionID: "rotated", Result: raw(map[string]string{"old_session_id": session, "new_session_id": "rotated"})})
+				if w := post(session, true, conversation); w.Code != 409 {
+					t.Fatalf("old session: %d", w.Code)
+				}
+				session = "rotated"
+			case "termination":
+				record(contracts.RunnerObservation{Kind: "runtime_terminated", RuntimeSessionID: session, TerminationProof: &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: session, CleanupComplete: true, VerifiedAt: time.Now().UTC()}})
+				if w := post(session, true, conversation); w.Code != 409 {
+					t.Fatalf("terminated session: %d", w.Code)
+				}
+				return
+			}
+			read(post(session, true, conversation), tc.wantStart)
+			record(binding)
+			read(post(session, true, conversation), false)
+		})
 	}
 }
 

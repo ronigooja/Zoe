@@ -209,6 +209,7 @@ type Server struct {
 	store              *storage.Store
 	diagnostics        diagnosticLimiter
 	clientSockets      clientSockets
+	openCodeFreshMu    sync.Mutex
 	cfg                Config
 	commands           map[string]CommandHandler
 	commandPreflights  map[string]func(context.Context, contracts.Principal, contracts.CommandRequest) error
