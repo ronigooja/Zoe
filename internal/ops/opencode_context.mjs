@@ -119,7 +119,7 @@ function providerSystem(body) {
   return { present: true, parts }
 }
 
-export function requestCapture(body, system = providerSystem(body ?? {})) {
+export function requestCapture(body, system = providerSystem(body ?? {}), toolResultParts = true) {
   const chat = Array.isArray(body?.messages)
   const gemini = !chat && Array.isArray(body?.contents)
   const items = chat ? body.messages : gemini ? body.contents : body?.input
@@ -143,10 +143,11 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
     const kind = forcedKind ?? (type.includes("image") || mime?.startsWith?.("image/") ? "image" :
       type.includes("audio") || mime?.startsWith?.("audio/") ? "audio" : "file")
     const text = `[${kind[0].toUpperCase()}${kind.slice(1)} attachment]`
-    const candidate = typeof source === "string" ? source : obj.url ?? obj.uri ?? obj.file_uri ?? obj.fileUri ?? obj.file_id ?? part.file_id
+    const candidate = typeof source === "string" ? source : obj.url ?? obj.uri ?? obj.file_url ?? obj.file_uri ?? obj.fileUri ?? obj.file_id ?? part.file_url ?? part.file_id
     let data = obj.data ?? obj.file_data ?? part.file_data, reference = candidate, mediaType = mime
-    if (typeof candidate === "string" && candidate.startsWith("data:")) {
-      const match = /^data:([^;,]+)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(candidate)
+    const dataURL = typeof data === "string" && data.startsWith("data:") ? data : candidate
+    if (typeof dataURL === "string" && dataURL.startsWith("data:")) {
+      const match = /^data:([^;,]+)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(dataURL)
       data = match?.[2]; mediaType ??= match?.[1]; reference = undefined
     }
     if (typeof data !== "string" || !data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.replace(/=+$/, "").length % 4 === 1 ||
@@ -179,7 +180,8 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
   }
   function addText(role, value, label = role, status, privileged = false) {
     const isAttachment = part => requestAttachmentTypes.has(part?.type) || part?.inlineData || part?.inline_data || part?.fileData || part?.file_data
-    if (Array.isArray(value) && value.some(part => isAttachment(part) || ["tool_use", "tool_result", "thinking", "redacted_thinking"].includes(part?.type) || (object(part) && part.type == null))) {
+    if (Array.isArray(value) && (value.some(part => isAttachment(part) || ["tool_use", "tool_result", "thinking", "redacted_thinking"].includes(part?.type) || (object(part) && part.type == null)) ||
+      (toolResultParts && ["tool", "function", "tool_result"].includes(role) && structuredText(value) === undefined))) {
       let pending = []
       const flush = () => { if (pending.length) { addText(role, pending, label, status, privileged); pending = [] } }
       for (const part of value) {
@@ -187,7 +189,15 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
         else if (part?.type === "tool_use") { flush(); addCall(part, typeof part.input === "string" ? part.input : object(part.input) ? JSON.stringify(part.input) : undefined, status) }
         else if (part?.type === "tool_result") { flush(); addText("tool_result", part.content, "Tool result", status) }
         else if (object(part?.functionCall)) { flush(); addCall(part.functionCall, object(part.functionCall.args) ? JSON.stringify(part.functionCall.args) : undefined, status) }
-        else if (object(part?.functionResponse)) { flush(); const response = part.functionResponse.response; addText("tool_result", typeof response === "string" ? response : object(response) ? JSON.stringify(response) : undefined, "Tool result", status) }
+        else if (object(part?.functionResponse)) {
+          flush()
+          const { response, parts } = part.functionResponse
+          addText("tool_result", typeof response === "string" || (toolResultParts && Array.isArray(response)) ? response : object(response) ? JSON.stringify(response) : undefined, "Tool result", status)
+          if (toolResultParts && parts !== undefined) {
+            if (Array.isArray(parts)) { if (parts.length) addText("tool_result", parts, "Tool result", status) }
+            else unavailable()
+          }
+        }
         else if (["thinking", "redacted_thinking"].includes(part?.type) || part?.thought === true) { flush(); reasoning() }
         else if (object(part) && part.type == null && typeof part.text === "string") pending.push({ type: "text", text: part.text })
         else if (structuredText([part]) !== undefined) pending.push(part)
@@ -428,11 +438,11 @@ function legacyRequestMessages(blocks, text, secrets) {
 
 function finalCapture(body) {
   if (Array.isArray(body?.output)) {
-    const { text, incomplete } = requestCapture({ input: body.output })
+    const { text, incomplete } = requestCapture({ input: body.output }, undefined, false)
     return { text, incomplete: incomplete || unfinished(body.status) }
   }
   if (Array.isArray(body?.choices) && body.choices.some(choice => choice?.message)) {
-    const { text, incomplete } = requestCapture({ messages: body.choices.flatMap(choice => choice?.message ? [choice.message] : []) })
+    const { text, incomplete } = requestCapture({ messages: body.choices.flatMap(choice => choice?.message ? [choice.message] : []) }, undefined, false)
     return { text, incomplete: incomplete || body.choices.some(choice => !choice?.message || ["length", "content_filter"].includes(choice?.finish_reason)) }
   }
 }

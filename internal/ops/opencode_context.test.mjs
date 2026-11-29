@@ -149,6 +149,50 @@ test("captures Google Interactions steps in their sent order", () => {
   assert.deepEqual(requestAttachments(capture.blocks, capture.text, []).map(({ kind, data }) => [kind, data]), [["audio", "AAEC"]])
 })
 
+test("captures Gemini function responses and their ordered media", () => {
+  const capture = requestCapture({ contents: [{ role: "user", parts: [
+    { functionResponse: { name: "look", response: { name: "look", content: "你好" }, parts: [
+      { inlineData: { mimeType: "image/png", data: "YWJj" } },
+      { unknown: true }, { inlineData: { mimeType: "audio/wav", data: "AAEC" } },
+    ] } }, { text: "after" },
+  ] }] })
+  assert.equal(capture.incomplete, true)
+  assert.equal(capture.text, 'Tool result:\n{"name":"look","content":"你好"}\n\n[Image attachment]\n\n[Model content unavailable]\n\n[Audio attachment]\n\nuser:\nafter')
+  const attachments = requestAttachments(capture.blocks, capture.text, [])
+  assert.deepEqual(attachments.map(({ kind, data }) => [kind, data]), [["image", "YWJj"], ["audio", "AAEC"]])
+  assert.deepEqual(attachments.map(({ start, end }) => Buffer.from(capture.text).subarray(start, end).toString()), ["[Image attachment]", "[Audio attachment]"])
+})
+
+test("captures ordered multimodal tool result arrays across providers", () => {
+  const examples = [
+    { input: [{ type: "function_result", result: [{ type: "text", text: "before" }, { type: "image", mime_type: "image/png", data: "YWJj" }, { type: "mystery" }, { type: "text", text: "after" }] }] },
+    { input: [{ type: "function_call_output", output: [{ type: "input_text", text: "before" }, { type: "input_image", image_url: "data:image/png;base64,YWJj" }, { type: "mystery" }, { type: "input_text", text: "after" }] }] },
+    { messages: [{ role: "user", content: [{ type: "tool_result", content: [{ type: "text", text: "before" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "YWJj" } }, { type: "mystery" }, { type: "text", text: "after" }] }] }] },
+  ]
+  for (const body of examples) {
+    const capture = requestCapture(body)
+    assert.equal(capture.incomplete, true)
+    assert.equal(capture.text, "Tool result:\nbefore\n\n[Image attachment]\n\n[Model content unavailable]\n\nTool result:\nafter")
+    assert.equal(requestAttachments(capture.blocks, capture.text, [])[0].data, "YWJj")
+  }
+  const textOnly = requestCapture({ input: [{ type: "function_result", result: [{ type: "text", text: "one" }, { type: "text", text: "two" }] }] })
+  assert.equal(textOnly.text, "Tool result:\none\ntwo")
+  assert.equal(textOnly.incomplete, false)
+  const unknown = requestCapture({ input: [{ type: "function_call_output", output: [{ type: "input_text", text: "one" }, { type: "unknown" }, { type: "input_text", text: "two" }] }] })
+  assert.equal(unknown.text, "Tool result:\none\n\n[Model content unavailable]\n\nTool result:\ntwo")
+  assert.equal(unknown.incomplete, true)
+})
+
+test("captures output file data URLs and retains filtered file URL references", () => {
+  const capture = requestCapture({ input: [{ type: "function_call_output", output: [
+    { type: "input_file", filename: "original.pdf", file_data: "data:application/pdf;base64,AAEC/w==" },
+    { type: "input_file", filename: "remote.pdf", file_url: "https://example.invalid/remote.pdf?token=fixture" },
+  ] }] })
+  assert.equal(capture.incomplete, false)
+  assert.deepEqual(requestAttachments(capture.blocks, capture.text, []).map(({ data, reference, filename }) => [data, reference, filename]),
+    [["AAEC/w==", undefined, "original.pdf"], [undefined, "https://example.invalid/remote.pdf", "remote.pdf"]])
+})
+
 test("captures provider system channels without inventing unsupported content", () => {
   const messages = [{ role: "user", content: "質問" }]
   for (const body of [
@@ -221,13 +265,18 @@ test("indexes complete tools after unverified blocks only with sparse support", 
   assert.deepEqual(indexed(body, ["fixture-secret"]).spans, [prefix])
   const call = 'read\n{"observed":true}'
   const result = '{"complete":"界"}'
+  const visible = '好🙂 [redacted]\n\nTool call:\n' + call
+  const visibleStart = bytes.indexOf(visible)
   assert.deepEqual(partial.spans, [prefix, {
+    role: "tool_result", start: visibleStart, end: visibleStart + Buffer.byteLength(visible), complete: true,
+  }, {
     role: "tool_call", start: bytes.lastIndexOf(call), end: bytes.lastIndexOf(call) + Buffer.byteLength(call), complete: true,
   }, {
     role: "tool_result", start: bytes.lastIndexOf(result), end: bytes.length, complete: true,
   }])
-  assert.equal(bytes.subarray(prefix.end, partial.spans[1].start).toString(), '\n\n[Model content unavailable]\n\nTool result:\n好🙂 [redacted]\n\nTool call:\nread\n{"observed":true}\n\nTool call:\n')
-  assert.equal(bytes.subarray(partial.spans[1].end, partial.spans[2].start).toString(), '\n\nTool result:\n{"partial":\n\nTool result:\n')
+  assert.equal(bytes.subarray(prefix.end, partial.spans[1].start).toString(), '\n\n[Model content unavailable]\n\nTool result:\n')
+  assert.equal(bytes.subarray(partial.spans[1].end, partial.spans[2].start).toString(), '\n\n[Model content unavailable]\n\nTool call:\n')
+  assert.equal(bytes.subarray(partial.spans[2].end, partial.spans[3].start).toString(), '\n\nTool result:\n{"partial":\n\nTool result:\n')
 
   const unsafe = indexed(body, ["fixture-secret", '{"partial":\n\nTool result:'], true)
   assert.match(unsafe.text, /\n\nTool result:\n\[redacted\]\n\{"complete":"界"\}$/)
