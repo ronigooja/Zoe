@@ -87,6 +87,12 @@ final class ModelMonitorRequestMetadataTests: XCTestCase {
         XCTAssertEqual(event.readableText(embeddedJSON: true), "tools:\n  - name: read")
     }
 
+    func testToolChangesRenderWithoutReconstructingDefinitions() {
+        let event = request(payload: ["text": .string("user:\nhi"), "tool_changes": .object(["removed": tools])],
+                            spans: [ModelMonitorSpan(role: "user", start: 6, end: 8, complete: true)])
+        XCTAssertEqual(event.readableText(embeddedJSON: true), "user:\nhi\n\ntool_changes:\n  removed:\n    - name: read")
+    }
+
     func testRequestWithoutStructureKeepsExistingRendering() {
         let event = request(payload: ["text": .string("x")])
         XCTAssertEqual(event.readableText(embeddedJSON: false), ModelMonitorPayloadText.render(.object(["text": .string("x")])))

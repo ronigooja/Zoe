@@ -152,8 +152,8 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         return nil
     }
 
-    private static let requestMetadataKeys: Set<String> = ["model", "tools", "options"]
-    private static let requestStructureKeys: Set<String> = ["tools", "options"]
+    private static let requestMetadataKeys: Set<String> = requestStructureKeys.union(["model"])
+    private static let requestStructureKeys: Set<String> = ["tools", "tool_changes", "options"]
     private static let reasoningPaths: [[String]] = [
         ["thinking_level"], ["thinkingLevel"],
         ["generation_config", "thinkingConfig", "thinkingLevel"], ["generationConfig", "thinkingConfig", "thinkingLevel"],

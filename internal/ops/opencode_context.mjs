@@ -43,6 +43,8 @@ export function requestSettings(body, secrets) {
   const fields = {}
   if (typeof body.model === "string" && body.model !== "") fields.model = body.model
   if (Array.isArray(body.tools)) fields.tools = body.tools
+  else if (!Object.hasOwn(body, "tools") && !referencesContext(body) &&
+    (Array.isArray(body.messages) || Array.isArray(body.input) || typeof body.input === "string")) fields.tools = []
   if (Object.keys(options).length) fields.options = options
   return Object.keys(fields).length ? cleanValue(fields, secrets) : undefined
 }

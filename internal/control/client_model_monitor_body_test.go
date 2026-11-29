@@ -17,6 +17,45 @@ func monitorMessageEvent(conversation string, blocks ...modelmonitor.RequestMess
 		Payload: monitorTextBody(openCodeMessageText(blocks)), RequestMessages: blocks}
 }
 
+func TestMonitorToolDefinitionsDelta(t *testing.T) {
+	b := make(monitorRequestBaselines)
+	const first = `[{"type":"function","function":{"name":"read"}},{"name":"code_mode"}]`
+	const second = `[{"name":"code_mode","v":2},{"name":"search"}]`
+	for _, tc := range []struct {
+		name, tools, wantTools, wantChanges string
+		reset, fresh                        bool
+	}{
+		{"first", first, first, "", false, false},
+		{"same", first, "", "", false, false},
+		{"changed", second, "", `{"added":[{"name":"search"}],"modified":[{"name":"code_mode","v":2}],"removed":[{"type":"function","name":"read"}]}`, false, false},
+		{"empty", `[]`, "", `{"removed":[{"type":"","name":"code_mode"},{"type":"","name":"search"}]}`, false, false},
+		{"empty again", `[]`, "", "", false, false},
+		{"after gap", first, first, "", true, false},
+		{"fresh", first, first, "", false, true},
+		{"unobserved", "", "", false, false},
+		{"after unobserved", first, first, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.reset {
+				b.invalidate("opencode_context")
+			}
+			e := monitorMessageEvent("conversation")
+			e.ConversationStart = tc.fresh
+			fields := map[string]json.RawMessage{"text": json.RawMessage(`""`), "model": json.RawMessage(`"current"`)}
+			if tc.tools != "" {
+				fields["tools"] = json.RawMessage(tc.tools)
+			}
+			e.Payload, _ = json.Marshal(fields)
+			b.commit(b.prepare(&e))
+			fields = nil
+			_ = json.Unmarshal(e.Payload, &fields)
+			if string(fields["tools"]) != tc.wantTools || string(fields["tool_changes"]) != tc.wantChanges || string(fields["model"]) != `"current"` {
+				t.Fatalf("unexpected payload: %s", e.Payload)
+			}
+		})
+	}
+}
+
 func monitorSpanEvent(conversation string, partial bool, blocks ...modelmonitor.RequestMessage) modelmonitor.Event {
 	e := monitorMessageEvent(conversation)
 	var text strings.Builder

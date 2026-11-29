@@ -32,7 +32,8 @@ test("captures request settings structurally without exporting credentials or en
     options: { max_tokens: 4000, stream: false, reasoning: { effort: "high" }, temperature: 0 },
   })
   assert.deepEqual(requestSettings({ tools: [], model: "fixture-model" }, []), { tools: [], model: "fixture-model" })
-  assert.equal(requestSettings({ input: "message", model: "" }, []), undefined)
+  assert.deepEqual(requestSettings({ input: "message", model: "" }, []), { tools: [] })
+  assert.equal(requestSettings({ input: "message", previous_response_id: "opaque" }, []), undefined)
 })
 
 test("decodes real SSE text and tool deltas without duplicating them", async () => {
