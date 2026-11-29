@@ -32,6 +32,7 @@ type openCodeObservation struct {
 	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
 	ContextSources    []modelmonitor.ContextSource  `json:"context_sources,omitempty"`
 	RequestSettings   *openCodeRequestSettings      `json:"request_settings,omitempty"`
+	Attachments       json.RawMessage               `json:"attachments,omitempty"`
 }
 
 type openCodeRequestSettings struct {
@@ -93,7 +94,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true, "supports_context_sources": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true, "supports_context_sources": true, "supports_attachments": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -138,6 +139,13 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	body := map[string]any{"text": in.Text}
+	if in.Type == "request" && len(in.Attachments) != 0 {
+		attachments, complete := cleanOpenCodeAttachments(in.Attachments, in.Text, in.Text != originalText, in.RequestSpans, secrets)
+		in.Incomplete = in.Incomplete || !complete
+		if len(attachments) != 0 {
+			body["attachments"] = attachments
+		}
+	}
 	if settings := in.RequestSettings; in.Type == "request" && settings != nil {
 		if settings.Model != "" {
 			body["model"] = cleanOpenCodeSetting(settings.Model, secrets)
@@ -150,7 +158,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	payload, _ := json.Marshal(body)
-	if !matchesOpenCodeText(in.Text, in.RequestMessages) {
+	if !matchesOpenCodeText(in.Text, in.RequestMessages) || hasOpenCodeAttachmentMarker(originalText) {
 		in.RequestMessages = nil
 	}
 	if !openCodeObservationID.MatchString(in.ConversationID) {

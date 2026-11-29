@@ -116,6 +116,16 @@ test("captures ordered attachments with redacted UTF-8 offsets and safe metadata
   assert.equal(requestSpans(capture.blocks, text, secrets, true).length, 2)
 })
 
+test("filters attachment URI credentials without fetching the reference", () => {
+  const capture = requestCapture({ input: [{ type: "user_input", content: [
+    { type: "document", uri: "https://user:secret@example.invalid/a?token=hidden#fragment", mime_type: "application/pdf" },
+    { type: "document", uri: "files/abc" },
+    { type: "document", uri: "https://example.invalid/fixture%2dsecret" },
+  ] }] })
+  assert.deepEqual(requestAttachments(capture.blocks, capture.text, ["fixture-secret"]).map(item => item.reference),
+    ["https://example.invalid/a", "files/abc"])
+})
+
 test("captures provider tool blocks and does not expose opaque reasoning", () => {
   const capture = requestCapture({ messages: [{ role: "assistant", content: [
     { type: "text", text: "before" }, { type: "thinking", thinking: "private reasoning" },
@@ -316,7 +326,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     let deliver, count = 2, supportSpans = true, supportFresh = true, supportSettings = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(supportSettings ? { supports_request_settings: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}), ...(!url.includes("/old-provenance/") ? { supports_context_sources: true } : {}) })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(supportSettings ? { supports_request_settings: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true, supports_attachments: true } : {}), ...(!url.includes("/old-provenance/") ? { supports_context_sources: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
@@ -402,6 +412,9 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.ok(prefix && sparse)
     assert.equal(sparse.text, prefix.text)
     assert.equal(sparse.incomplete, undefined)
+    assert.equal(prefix.incomplete, true)
+    assert.equal(prefix.attachments, undefined)
+    assert.deepEqual(sparse.attachments?.map(({ kind, reference }) => [kind, reference]), [["image", "opaque"]])
     assert.equal(sparse.first_primary_send, true)
     assert.deepEqual(sparse.request_spans, [...prefix.request_spans, { role: "tool_result", start: sparse.text.length - 2, end: sparse.text.length, complete: true }])
 

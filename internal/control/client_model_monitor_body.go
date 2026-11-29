@@ -47,14 +47,23 @@ func (b monitorRequestBaselines) prepare(event *modelmonitor.Event) monitorReque
 	if event.Type != "request" || event.ConversationID == "" {
 		return update
 	}
+	var text string
 	if event.Component == "opencode_context" {
-		update.baseline.tools = selectMonitorTools(event, b[update.key].tools)
-	}
-	if len(event.RequestSpans) != 0 {
-		text, ok := monitorOpenCodeText(event.Payload)
-		if !ok {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(event.Payload, &fields) != nil || fields == nil {
 			return update
 		}
+		update.baseline.tools = selectMonitorTools(event, fields, b[update.key].tools)
+		var ok bool
+		text, ok = monitorBodyString(fields["text"])
+		// Text around a marker can belong to the same message as the media.
+		// Without message identity, even literal or invalid markers prevent
+		// both comparison and creation of a text baseline for this request.
+		if !ok || fields["attachments"] != nil || hasOpenCodeAttachmentMarker(text) {
+			return update
+		}
+	}
+	if len(event.RequestSpans) != 0 {
 		leading := modelmonitor.LeadingOpenCodeRequestSpans(event.RequestSpans)
 		blocks := make([]modelmonitor.RequestMessage, 0, len(leading))
 		for _, span := range leading {
@@ -94,11 +103,7 @@ type monitorToolChanges struct {
 	Order    []monitorToolID   `json:"order,omitempty"`
 }
 
-func selectMonitorTools(event *modelmonitor.Event, prior json.RawMessage) json.RawMessage {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(event.Payload, &fields) != nil || fields == nil {
-		return nil
-	}
+func selectMonitorTools(event *modelmonitor.Event, fields map[string]json.RawMessage, prior json.RawMessage) json.RawMessage {
 	current := fields["tools"]
 	if event.Truncated || len(current) == 0 || current[0] != '[' {
 		return nil

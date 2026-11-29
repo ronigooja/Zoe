@@ -14,7 +14,8 @@ import (
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 )
 
-func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
+func openCodeObservationSocketFixture(t *testing.T) (string, string, func(string, []byte) *httptest.ResponseRecorder) {
+	t.Helper()
 	s, base, key := clientSocketFixture(t, nil)
 	const now = "2026-10-24T12:00:00Z"
 	for _, statement := range []string{
@@ -26,18 +27,24 @@ func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := dialClientSocket(t, base, key, "")
-	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
-	if f := readClientSocket(t, c); string(f["type"]) != `"subscribed"` || f["server_request_delta"] != nil {
-		t.Fatal("unexpected monitor acknowledgement")
-	}
 	ingress := func(method string, body []byte) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "/", bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer fixture-credential")
 		r.SetPathValue("session_id", "session")
 		r = r.WithContext(context.WithValue(r.Context(), runnerPrincipalKey{}, contracts.RunnerPrincipal{RunnerID: "runner", Scopes: []string{"runner:control:read"}}))
 		w := httptest.NewRecorder()
 		s.handleOpenCodeObservation(w, r)
 		return w
+	}
+	return base, key, ingress
+}
+
+func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
+	base, key, ingress := openCodeObservationSocketFixture(t)
+	c := dialClientSocket(t, base, key, "")
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
+	if f := readClientSocket(t, c); string(f["type"]) != `"subscribed"` || f["server_request_delta"] != nil {
+		t.Fatal("unexpected monitor acknowledgement")
 	}
 	var in openCodeObservation
 	if w := ingress("GET", nil); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &in) != nil || in.Generation == 0 {

@@ -157,8 +157,12 @@ export function requestCapture(body, system = providerSystem(body ?? {})) {
     }
     if (typeof reference !== "string" || !reference || reference.startsWith("data:")) reference = undefined
     if (typeof reference === "string" && /^https?:/i.test(reference)) {
-      try { const url = new URL(reference); if (url.username || url.password || url.search || url.hash) reference = undefined } catch { reference = undefined }
-    } else if (reference && !/^[A-Za-z0-9_.-]+$/.test(reference)) reference = undefined
+      try {
+        const url = new URL(reference)
+        url.username = url.password = url.search = url.hash = ""
+        reference = /[\\\p{Cc}]/u.test(reference) ? undefined : url.href
+      } catch { reference = undefined }
+    } else if (reference && !/^(?:files\/)?[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(reference)) reference = undefined
     const metadata = { kind, ...(typeof mediaType === "string" ? { media_type: mediaType } : {}),
       ...(typeof (obj.filename ?? part.filename) === "string" ? { filename: obj.filename ?? part.filename } : {}),
       ...(data ? { data } : reference ? { reference } : {}) }
@@ -284,7 +288,11 @@ export function requestAttachments(blocks, redacted, secrets) {
       const safe = value => typeof value === "string" && clean(value, secrets) === value
       const raw = data && Buffer.from(data, "base64")
       const secretBytes = raw && secrets.some(secret => secret && raw.includes(Buffer.from(secret)))
-      if ((data && !secretBytes) || (reference && safe(reference))) attachments.push({ start, end, kind,
+      let safeReference = reference && safe(reference)
+      if (safeReference && /^https?:/.test(reference)) {
+        try { safeReference = safe(decodeURIComponent(new URL(reference).pathname)) } catch { safeReference = false }
+      }
+      if ((data && !secretBytes) || safeReference) attachments.push({ start, end, kind,
         ...(safe(media_type) ? { media_type } : {}), ...(safe(filename) ? { filename } : {}),
         ...(data && !secretBytes ? { data } : { reference }) })
     }
@@ -610,7 +618,7 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources } = value
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources, supports_attachments } = value
         return generation && boot && run_id && attempt_id && fence ? {
           fields: { generation, boot, run_id, attempt_id, fence },
           conversationMetadata: conversation_metadata === true,
@@ -619,6 +627,7 @@ export default {
           freshConversation: supports_fresh_model_conversation === true,
           requestSettings: supports_request_settings === true,
           contextSources: supports_context_sources === true,
+          attachments: supports_attachments === true,
         } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
@@ -646,7 +655,7 @@ export default {
       const metadata = call.lease.conversationMetadata
       const body = { ...call.lease.fields, call_id: call.id, type, text, truncated: false }
       if (type === "request" && blocks) {
-        const attachments = requestAttachments(blocks, text, secrets)
+        const attachments = call.lease.attachments ? requestAttachments(blocks, text, secrets) : undefined
         if (attachments) body.attachments = attachments
         if (blocks.some(block => block.attachment) && (attachments?.length ?? 0) !== blocks.filter(block => block.attachment).length) incomplete = true
       }

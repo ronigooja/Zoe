@@ -59,7 +59,7 @@ extension ModelMonitorEvent {
         if let components = URLComponents(string: value), let scheme = components.scheme {
             return ["http", "https"].contains(scheme.lowercased()) && components.host != nil && components.user == nil && components.password == nil && components.query == nil && components.fragment == nil
         }
-        return !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0) }
+        return value.range(of: #"^(?:files/)?[A-Za-z0-9][A-Za-z0-9_.-]*$"#, options: .regularExpression) != nil
     }
 
     public func attachmentParts(in range: Range<Int>) -> [ModelMonitorAttachmentPart] {
