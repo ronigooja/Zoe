@@ -651,7 +651,11 @@ private struct InitialContextGroups: View {
         VStack(alignment: .leading, spacing: 6) {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(sections) { section in
-                    group(section)
+                    if case .message(role: "user", complete: _) = section.kind {
+                        InlineUserMessage(section: section, title: title(section, nested: false))
+                    } else {
+                        group(section)
+                    }
                 }
             }
             HStack(spacing: 12) {
@@ -669,8 +673,9 @@ private struct InitialContextGroups: View {
     }
 
     private var allKeys: [SectionKey] {
-        sections.flatMap { section in
-            [SectionKey(group: section.id, child: nil)] + section.children.map { SectionKey(group: section.id, child: $0.id) }
+        sections.flatMap { section -> [SectionKey] in
+            if case .message(role: "user", complete: _) = section.kind { return [] }
+            return [SectionKey(group: section.id, child: nil)] + section.children.map { SectionKey(group: section.id, child: $0.id) }
         }
     }
 
@@ -775,6 +780,30 @@ private struct InitialContextGroups: View {
         case "tool_changes": uiText("Tool changes")
         case "options": uiText("Options")
         default: key
+        }
+    }
+}
+
+private struct InlineUserMessage: View {
+    let section: ModelMonitorRequestSection
+    let title: String
+    @State private var expanded = false
+
+    var body: some View {
+        let text = section.body
+        let preview = ModelMonitorPreview(text)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.semibold))
+            Text(expanded ? text : preview.text)
+                .font(.caption.monospaced()).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if preview.isCut {
+                Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", text.count)) {
+                    expanded.toggle()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
         }
     }
 }
