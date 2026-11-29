@@ -279,7 +279,7 @@ func TestReseededWorkerBindingDoesNotClaimFreshConversation(t *testing.T) {
 			claim := testClaim()
 			j := openTestJournal(t)
 			if mode == "existing-journal" {
-				if _, err := j.SaveClaim(ctx, claim, RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: "1"}, "claimed"); err != nil {
+				if _, err := j.SaveClaim(ctx, claim, RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: "1", Model: "model", ModelRouteID: claim.ModelRouteID, Agent: claim.Agent, Permissions: claim.PermissionRules, Prompt: buildPrompt(claim)}, "claimed"); err != nil {
 					t.Fatal(err)
 				}
 			}
