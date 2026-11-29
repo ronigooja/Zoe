@@ -355,6 +355,9 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       ["missing-wire-input", "環\n\n境"],
       ["different-model", "環\n\n境"],
       ["ambiguous-draft", "環\n\n境"],
+      ["duplicate-wire", "環\n\n境"],
+      ["overlap-wire", "環\n\n境"],
+      ["duplicate-draft", "環\n\n境"],
     ]
     const priorCount = count
     count += snapshots.length
@@ -363,7 +366,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       const draftText = sessionID === "different-wire" ? "環\n\n境" : instruction
       const system = [
         { type: "text", text: "始" },
-        { type: "text", text: "# Your Model\nUnmarked, not evidence of origin" },
+        { type: "text", text: sessionID === "overlap-wire" ? "始\n環" : sessionID === "duplicate-draft" ? "始" : "# Your Model\nUnmarked, not evidence of origin" },
         { type: "text", text: "Stale before later context callback" },
       ]
       const draft = { ...event, sessionID, agent: "agent", system }
@@ -373,7 +376,9 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       const expected = structuredClone(system)
       await hooks.get("model.request")(draft)
       assert.deepEqual(draft.system, expected)
-      const wireText = [system[0].text, system[1].text, instruction].join("\n")
+      const wireText = sessionID === "overlap-wire" ? `始\n${instruction}` :
+        [system[0].text, "追加 outbound text", sessionID === "duplicate-draft" ? "unrelated" : system[1].text, instruction,
+          ...(sessionID === "duplicate-wire" ? [instruction] : [])].join("\n")
       const outbound = { ...draft, model: sessionID === "different-model" ? { ...draft.model, id: "other" } : draft.model }
       if (sessionID === "provenance-http") {
         const body = JSON.stringify({ messages: [{ role: "system", content: wireText }, { role: "user", content: sessionID }] })
@@ -391,9 +396,15 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       clearTimeout(timer)
       timer = setTimeout(() => reject(new Error("source observation timed out")), 2000)
     })])).slice(priorCount)
-    assert.equal(sourceEvents.filter(input => input.context_sources).length, 2)
+    const bySession = sessionID => sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
+    assert.equal(sourceEvents.filter(input => input.context_sources).length, 5)
+    for (const sessionID of ["different-wire", "duplicate-wire"]) {
+      assert.deepEqual(bySession(sessionID).context_sources, [{ source: "agent system", start: 8, end: 11 }])
+    }
+    assert.deepEqual(bySession("duplicate-draft").context_sources.map(({ source }) => source), ["instructions"])
+    assert.equal(bySession("overlap-wire").context_sources, undefined)
     for (const sessionID of ["provenance-http", "provenance-ws"]) {
-      const input = sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
+      const input = bySession(sessionID)
       const bytes = Buffer.from(input.text)
       const [agent, instructions] = input.context_sources
       assert.deepEqual(agent, { source: "agent system", start: 8, end: 11 })

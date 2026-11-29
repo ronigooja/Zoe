@@ -207,32 +207,53 @@ function contextSnapshot(system) {
 
 function contextSources(parts, blocks, spans, secrets) {
   if (!parts?.some(part => part.source) || !spans?.length) return undefined
-  let leading = 0
-  while (systemRole(blocks[leading]?.role)) {
-    if (!blocks[leading].systemParts) return undefined
-    leading++
+  const wire = []
+  for (let index = 0; systemRole(blocks[index]?.role); index++) {
+    const block = blocks[index]
+    if (!block.systemParts) return undefined
+    let offset = 0
+    for (const text of block.systemParts) {
+      wire.push({ index, offset, text })
+      offset += encoder.encode(text).length + 1
+    }
   }
-  // Match the entire leading system projection, not text found by substring
-  // search. OpenCode joins adjacent system parts with a single newline in
-  // provider strings; the indexed wire text also separates text parts by LF.
-  const separate = leading === parts.length && parts.every(({ text }, index) => blocks[index].systemParts?.length === 1 && text === blocks[index].systemParts[0])
-  const wireParts = leading === 1 ? blocks[0].systemParts : undefined
-  const joined = wireParts?.length === 1 ? parts.map(({ text }) => text).join("\n") === wireParts[0] :
-    wireParts?.length === parts.length && parts.every(({ text }, index) => text === wireParts[index])
-  if (!separate && !joined) return undefined
+
+  const counts = new Map()
+  for (const { text } of parts) counts.set(text, (counts.get(text) ?? 0) + 1)
+  const matches = []
+  for (const part of parts) {
+    if (counts.get(part.text) !== 1) continue
+    let match, ambiguous = false
+    for (const { index, offset, text } of wire) {
+      for (let at = text.indexOf(part.text); at !== -1; at = text.indexOf(part.text, at + 1)) {
+        const end = at + part.text.length
+        if ((at && text[at - 1] !== "\n") || (end !== text.length && text[end] !== "\n")) continue
+        if (match) { ambiguous = true; break }
+        const start = offset + encoder.encode(text.slice(0, at)).length
+        match = { index, start, end: start + encoder.encode(part.text).length, part }
+      }
+      if (ambiguous) break
+    }
+    if (match && !ambiguous) matches.push(match)
+  }
+  matches.sort((a, b) => a.index - b.index || a.start - b.start)
 
   const sources = []
-  let offset = 0
-  for (const [index, part] of parts.entries()) {
-    const wireIndex = separate ? index : 0
-    const span = spans[wireIndex]
-    const block = blocks[wireIndex]
-    const partBytes = encoder.encode(part.text).length
-    const start = (span?.start ?? 0) + (separate ? 0 : offset)
-    const end = start + partBytes
-    offset += partBytes + 1
-    if (!part.source || !span?.complete || span.role !== block.role || end > span.end || clean(block.text, secrets) !== block.text ||
+  let previousEnd = 0, previousBlock = -1
+  for (const [position, match] of matches.entries()) {
+    const { index, part } = match
+    const next = matches[position + 1]
+    const overlaps = (previousBlock === index && previousEnd > match.start) || (next?.index === index && next.start < match.end)
+    previousEnd = Math.max(previousBlock === index ? previousEnd : 0, match.end)
+    previousBlock = index
+    if (overlaps || !part.source) continue
+    const span = spans[index]
+    const block = blocks[index]
+    if (!span?.complete || span.role !== block.role || clean(block.text, secrets) !== block.text ||
       new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoder.encode(block.text)) !== block.text) continue
+    const start = span.start + match.start
+    const end = span.start + match.end
+    if (end > span.end) continue
 
     const source = { start, end, source: part.source }
     if (part.items?.every(({ key, text }) => typeof key === "string" && contextItemKey.test(key) && clean(key, secrets) === key && text) &&
