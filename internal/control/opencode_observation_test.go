@@ -68,11 +68,12 @@ func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
 		f := readClientSocket(t, c)
 		var e struct {
 			modelmonitor.Event
-			Delta json.RawMessage `json:"request_delta"`
+			Delta    json.RawMessage `json:"request_delta"`
+			Messages json.RawMessage `json:"request_messages"`
 		}
 		var payload map[string]string
 		if string(f["type"]) != `"event"` || string(f["sequence"]) != strconv.Itoa(i+1) || json.Unmarshal(f["event"], &e) != nil ||
-			json.Unmarshal(e.Payload, &payload) != nil || payload["text"] != tc.want || e.Truncated != tc.truncate || len(e.Delta) != 0 || len(e.RequestMessages) != 0 {
+			json.Unmarshal(e.Payload, &payload) != nil || payload["text"] != tc.want || e.Truncated != tc.truncate || len(e.Delta) != 0 || len(e.Messages) != 0 {
 			t.Fatalf("unexpected request body for event %d", i+1)
 		}
 		if tc.truncate {
