@@ -493,7 +493,6 @@ private struct ModelMonitorEventRow: View {
     let componentLabel: String
     let kindLabel: String
     @State private var expanded = false
-    @State private var showingInitialContext = false
     @State private var copied = false
     @State private var copyReset: Task<Void, Never>?
 
@@ -547,9 +546,6 @@ private struct ModelMonitorEventRow: View {
         .padding(8)
         .frame(maxWidth: placement == .fullWidth ? .infinity : nil, alignment: .leading)
         .background(background, in: RoundedRectangle(cornerRadius: 8))
-        .sheet(isPresented: $showingInitialContext) {
-            InitialContextSheet(event: event)
-        }
         .onDisappear {
             copyReset?.cancel()
             copyReset = nil
@@ -587,15 +583,10 @@ private struct ModelMonitorEventRow: View {
 
     @ViewBuilder private var payload: some View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
-        if event.hasInitialContext {
-            HStack(spacing: 12) {
-                Button(uiText("Initial context")) { showingInitialContext = true }
-                Button(copied ? uiText("Copied") : uiText("Copy")) {
-                    if let full = event.formattedPayload { copyPayload(full) }
-                }
+        if let sections = event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) {
+            InitialContextGroups(sections: sections, copied: copied) {
+                if let full = event.formattedPayload { copyPayload(full) }
             }
-            .buttonStyle(.link)
-            .font(.caption)
         } else if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
@@ -643,33 +634,25 @@ private struct ModelMonitorEventRow: View {
     }
 }
 
-private struct InitialContextSheet: View {
+private struct InitialContextGroups: View {
     private struct SectionKey: Hashable {
         let group: Int
         let child: Int?
     }
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var sections: [ModelMonitorRequestSection]
+    let sections: [ModelMonitorRequestSection]
+    let copied: Bool
+    let copy: () -> Void
     @State private var opened: Set<SectionKey> = []
-
-    init(event: ModelMonitorEvent) {
-        _sections = State(initialValue: event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) ?? [])
-    }
 
     var body: some View {
         let keys = allKeys
         let allOpen = !keys.isEmpty && keys.allSatisfy { opened.contains($0) }
-        VStack(alignment: .leading, spacing: 10) {
-            Text(uiText("Initial context")).font(.headline)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(sections) { section in
-                        group(section)
-                    }
+        VStack(alignment: .leading, spacing: 6) {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(sections) { section in
+                    group(section)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 8)
             }
             HStack(spacing: 12) {
                 if !keys.isEmpty {
@@ -677,14 +660,12 @@ private struct InitialContextSheet: View {
                         opened = allOpen ? [] : Set(keys)
                     }
                 }
-                Spacer()
-                Button(uiText("Done")) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                Button(copied ? uiText("Copied") : uiText("Copy"), action: copy)
             }
-            .font(.callout)
+            .buttonStyle(.link)
+            .font(.caption)
         }
-        .padding(16)
-        .frame(minWidth: 480, idealWidth: 640, maxWidth: 800, minHeight: 320, idealHeight: 520, maxHeight: 700)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var allKeys: [SectionKey] {
@@ -745,6 +726,10 @@ private struct InitialContextSheet: View {
     }
 
     private func sizeLabel(_ section: ModelMonitorRequestSection) -> String {
+        if section.kind == .field(key: "tools") {
+            let count = section.children.count
+            return count == 1 ? uiText("1 tool") : uiFormat("%d tools", count)
+        }
         let bytes = ByteCountFormatter.string(fromByteCount: Int64(section.byteCount), countStyle: .file)
         guard !section.children.isEmpty else { return bytes }
         let count = section.children.count
@@ -760,7 +745,7 @@ private struct InitialContextSheet: View {
         case .unindexed:
             return uiText("Unindexed text")
         case let .field(key):
-            return nested ? key : fieldLabel(key)
+            return nested ? section.title : fieldLabel(key)
         }
     }
 
@@ -781,6 +766,11 @@ private struct InitialContextSheet: View {
     private func fieldLabel(_ key: String) -> String {
         switch key {
         case "instructions": uiText("Instructions")
+        case "agent system": uiText("Agent system")
+        case "built-in default": uiText("Built-in default")
+        case "model identity": uiText("Model identity")
+        case "plugin": uiText("Plugin")
+        case "outbound system": uiText("Outbound system")
         case "tools": uiText("Tools")
         case "tool_changes": uiText("Tool changes")
         case "options": uiText("Options")

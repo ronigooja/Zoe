@@ -31,11 +31,12 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
 
     private func request(_ text: String, spans: [ModelMonitorSpan]?, truncated: Bool = false, extra: [String: JSONValue] = [:],
                          component: String = "opencode_context", kind: ModelMonitorEventKind = .request,
-                         conversationStart: Bool = true) -> ModelMonitorEvent {
+                         conversationStart: Bool = true, contextSources: [ModelMonitorContextSource] = []) -> ModelMonitorEvent {
         var payload = extra
         payload["text"] = .string(text)
         return ModelMonitorEvent(component: component, callID: "sections", time: nil, kind: kind, payload: .object(payload),
-                                 truncated: truncated, conversationID: "conv", conversationStart: conversationStart, requestSpans: spans)
+                                 truncated: truncated, conversationID: "conv", conversationStart: conversationStart, requestSpans: spans,
+                                 contextSources: contextSources)
     }
 
     func testVerifiedBlocksBecomeSectionsAndGapsStayLiteral() throws {
@@ -121,24 +122,56 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
 
     func testInitialContextGroupsVerifiedInstructionsAndNamesToolDefinitions() throws {
         let built = compose([
-            .block(role: "system", content: "你好", complete: true),
+            .block(role: "system", content: "你好\n\ndeveloper text", complete: true),
             .literal("\n\n"),
-            .block(role: "developer", content: "developer text", complete: true),
+            .block(role: "developer", content: "wire only", complete: true),
             .literal("\n\n"),
             .block(role: "user", content: "request", complete: true),
         ])
+        let start = built.spans[0].start
+        let end = built.spans[0].end
         let event = request(built.text, spans: built.spans, extra: ["tools": .array([
             .object(["type": .string("function"), "function": .object(["name": .string("code_mode")])]),
             .object(["type": .string("mcp"), "server_label": .string("remote")]),
+        ])], contextSources: [.init(start: start, end: end, source: "instructions", items: [
+            .init(start: start, end: start + 6, key: "core/codemode"),
+            .init(start: start + 8, end: end, key: "api/fixture"),
         ])])
         XCTAssertTrue(event.hasInitialContext)
         let sections = try XCTUnwrap(event.requestSections(embeddedJSON: true))
-        XCTAssertEqual(sections.map(\.title), ["instructions", "user", "tools"])
-        XCTAssertEqual(sections[0].children.map(\.title), ["system", "developer"])
+        XCTAssertEqual(sections.map(\.title), ["instructions", "outbound system", "user", "tools"])
+        XCTAssertEqual(sections[0].children.map(\.title), ["core/codemode", "api/fixture"])
         XCTAssertEqual(sections[0].children[0].byteCount, 6)
-        XCTAssertEqual(sections[2].children.map(\.title), ["code_mode", "remote"])
-        XCTAssertTrue(sections[2].children[0].body.contains("code_mode"))
-        XCTAssertEqual(sections[1].body, "request")
+        XCTAssertEqual(sections[3].children.map(\.title), ["code_mode", "remote"])
+        XCTAssertTrue(sections[3].children[0].body.contains("code_mode"))
+        XCTAssertEqual(sections[1].body, "wire only")
+        XCTAssertEqual(sections[2].body, "request")
+    }
+
+    func testBadInstructionBoundariesKeepWholeBlockLiteral() throws {
+        let built = compose([.block(role: "system", content: "你好", complete: true)])
+        let span = built.spans[0]
+        let event = request(built.text, spans: built.spans, contextSources: [
+            .init(start: span.start, end: span.end, source: "instructions", items: [
+                .init(start: span.start, end: span.start + 1, key: "core/codemode"),
+            ]),
+        ])
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: true))
+        XCTAssertEqual(sections[0].title, "instructions")
+        XCTAssertTrue(sections[0].children.isEmpty)
+        XCTAssertEqual(sections[0].body, "你好")
+    }
+
+    func testMergedSystemSpanShowsVerifiedSourcesAndWireOnlyRemainder() throws {
+        let built = compose([.block(role: "system", content: "base\n\nextra\n\nidentity", complete: true)])
+        let start = built.spans[0].start
+        let event = request(built.text, spans: built.spans, contextSources: [
+            .init(start: start, end: start + 4, source: "prompts/fixture.md", items: nil),
+            .init(start: start + 13, end: built.spans[0].end, source: "model identity", items: nil),
+        ])
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: false))
+        XCTAssertEqual(sections.map(\.title), ["prompts/fixture.md", "outbound system", "model identity"])
+        XCTAssertEqual(sections.map(\.body), ["base", "\n\nextra\n\n", "identity"])
     }
 
     func testUnverifiedInstructionsAreNotAssignedASource() throws {

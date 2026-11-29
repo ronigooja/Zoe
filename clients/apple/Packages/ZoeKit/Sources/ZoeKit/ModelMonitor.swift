@@ -66,6 +66,19 @@ public enum ModelMonitorEventKind: String, Equatable, Sendable {
     case toolResult = "tool_result"
 }
 
+struct ModelMonitorContextSource: Decodable, Equatable, Sendable {
+    struct Item: Decodable, Equatable, Sendable {
+        let start: Int
+        let end: Int
+        let key: String
+    }
+
+    let start: Int
+    let end: Int
+    let source: String
+    let items: [Item]?
+}
+
 public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case message(role: String, complete: Bool)
@@ -78,10 +91,7 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     public let title: String
     public var body: String { content.rendered }
     public let children: [ModelMonitorRequestSection]
-    public var byteCount: Int {
-        if case .group = content { return children.reduce(0) { $0 + $1.byteCount } }
-        return content.byteCount
-    }
+    public var byteCount: Int { content.byteCount }
     private let content: Content
 
     fileprivate init(id: Int, kind: Kind, title: String, content: Content, children: [ModelMonitorRequestSection]) {
@@ -96,13 +106,11 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
         case literal(String)
         case message(String, role: String, complete: Bool, embeddedJSON: Bool)
         case field(JSONValue, embeddedJSON: Bool)
-        case group
 
         var byteCount: Int {
             switch self {
             case let .literal(text), let .message(text, _, _, _): text.utf8.count
             case let .field(value, _): (try? JSONEncoder().encode(value).count) ?? 0
-            case .group: 0
             }
         }
 
@@ -113,7 +121,6 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
                 ModelMonitorPayloadText.renderBlock(role, text, complete: complete, embeddedJSON: embeddedJSON)
             case let .field(value, embeddedJSON):
                 ModelMonitorPayloadText.render(value, embeddedJSON: embeddedJSON)
-            case .group: ""
             }
         }
     }
@@ -145,10 +152,19 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let incomplete: Bool
     /// Block ranges of `payloadText`, validated on creation. Nil when absent or malformed; the payload still shows.
     public let requestSpans: [ModelMonitorSpan]?
+    private let contextSources: [ModelMonitorContextSource]
 
     public init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
                 conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-                requestSpans: [ModelMonitorSpan]? = nil) {
+                 requestSpans: [ModelMonitorSpan]? = nil) {
+        self.init(component: component, callID: callID, time: time, kind: kind, payload: payload,
+                  truncated: truncated, conversationID: conversationID, conversationStart: conversationStart,
+                  incomplete: incomplete, requestSpans: requestSpans, contextSources: [])
+    }
+
+    init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
+         conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
+         requestSpans: [ModelMonitorSpan]? = nil, contextSources: [ModelMonitorContextSource]) {
         self.component = component
         self.callID = callID
         self.time = time
@@ -160,6 +176,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.incomplete = incomplete
         self.requestSpans = component == "opencode_context" && kind == .request
             ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload), truncated: truncated) : nil
+        self.contextSources = component == "opencode_context" && kind == .request && conversationStart ? contextSources : []
     }
 
     /// The `text` field of an OpenCode-style payload, if present.
@@ -188,7 +205,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         let literal = truncated || incomplete
         var drafts: [ModelMonitorRequestDraft] = []
         if let text = payloadText, !text.isEmpty {
-            drafts += Self.groupInstructions(Self.textDrafts(text, spans: requestSpans, embeddedJSON: embeddedJSON))
+            drafts += textDrafts(text, embeddedJSON: embeddedJSON)
         }
         let fields = object.filter { key, _ in !Self.requestMetadataKeys.contains(key) && !(key == "text" && payloadText != nil) }
         for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
@@ -207,27 +224,6 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         }
     }
 
-    private static func groupInstructions(_ drafts: [ModelMonitorRequestDraft]) -> [ModelMonitorRequestDraft] {
-        var result: [ModelMonitorRequestDraft] = []
-        var instructions: [ModelMonitorRequestDraft] = []
-        func flush() {
-            guard !instructions.isEmpty else { return }
-            result.append(ModelMonitorRequestDraft(kind: .field(key: "instructions"), title: "instructions",
-                                                    content: .group, children: instructions))
-            instructions.removeAll()
-        }
-        for draft in drafts {
-            if case let .message(role, _) = draft.kind, role == "system" || role == "developer" {
-                instructions.append(draft)
-            } else {
-                flush()
-                result.append(draft)
-            }
-        }
-        flush()
-        return result
-    }
-
     private static func toolDrafts(_ value: JSONValue, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
         guard case let .array(tools) = value else { return [] }
         return tools.enumerated().map { index, tool in
@@ -244,9 +240,11 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         }
     }
 
-    private static func textDrafts(_ text: String, spans: [ModelMonitorSpan]?, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
-        guard let spans else { return [ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(text))] }
+    private func textDrafts(_ text: String, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
+        guard let spans = requestSpans else { return [ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(text))] }
         let bytes = Array(text.utf8)
+        let sources = contextSources.sorted { $0.start < $1.start }
+        var sourceIndex = 0
         var drafts: [ModelMonitorRequestDraft] = []
         var cursor = 0
         for span in spans {
@@ -259,14 +257,70 @@ public struct ModelMonitorEvent: Equatable, Sendable {
                 }
             }
             let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
-            drafts.append(ModelMonitorRequestDraft(kind: .message(role: span.role, complete: span.complete), title: label,
-                                                   content: .message(content, role: span.role, complete: span.complete, embeddedJSON: embeddedJSON)))
+            if span.complete && (span.role == "system" || span.role == "developer") {
+                while sourceIndex < sources.count && sources[sourceIndex].start < span.start { sourceIndex += 1 }
+                let first = sourceIndex
+                while sourceIndex < sources.count && sources[sourceIndex].start < span.end { sourceIndex += 1 }
+                drafts += Self.systemDrafts(span.start..<span.end, bytes: bytes, sources: sources[first..<sourceIndex])
+            } else {
+                drafts.append(ModelMonitorRequestDraft(kind: .message(role: span.role, complete: span.complete), title: label,
+                                                        content: .message(content, role: span.role, complete: span.complete, embeddedJSON: embeddedJSON)))
+            }
             cursor = span.end
         }
         if cursor < bytes.count {
             drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(String(decoding: bytes[cursor...], as: UTF8.self))))
         }
         return drafts
+    }
+
+    private static func systemDrafts(_ range: Range<Int>, bytes: [UInt8], sources: ArraySlice<ModelMonitorContextSource>) -> [ModelMonitorRequestDraft] {
+        func section(_ key: String, _ text: String, children: [ModelMonitorRequestDraft] = []) -> ModelMonitorRequestDraft {
+            ModelMonitorRequestDraft(kind: .field(key: key), title: key, content: .literal(text), children: children)
+        }
+        var cursor = range.lowerBound
+        var drafts: [ModelMonitorRequestDraft] = []
+        for source in sources {
+            guard source.start >= cursor, source.end > source.start, source.end <= range.upperBound,
+                  validContextCategory(source.source),
+                  let preceding = String(bytes: bytes[cursor..<source.start], encoding: .utf8),
+                  let text = String(bytes: bytes[source.start..<source.end], encoding: .utf8) else {
+                return [section("outbound system", String(decoding: bytes[range], as: UTF8.self))]
+            }
+            if !preceding.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", preceding)) }
+            let children = source.source == "instructions" ? instructionDrafts(source.items, range: source.start..<source.end, bytes: bytes) : []
+            drafts.append(section(source.source, text, children: children))
+            cursor = source.end
+        }
+        if cursor < range.upperBound {
+            let tail = String(decoding: bytes[cursor..<range.upperBound], as: UTF8.self)
+            if drafts.isEmpty || !tail.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", tail)) }
+        }
+        return drafts
+    }
+
+    private static func validContextCategory(_ value: String) -> Bool {
+        if ["agent system", "built-in default", "model identity", "instructions", "plugin", "outbound system"].contains(value) { return true }
+        let name = value.dropFirst("prompts/".count)
+        return value.hasPrefix("prompts/") && !name.isEmpty && !name.contains("/") && !name.contains("\\") && !name.contains(where: \.isNewline)
+    }
+
+    private static func instructionDrafts(_ items: [ModelMonitorContextSource.Item]?, range: Range<Int>, bytes: [UInt8]) -> [ModelMonitorRequestDraft] {
+        guard let items, !items.isEmpty else { return [] }
+        var cursor = range.lowerBound
+        var drafts: [ModelMonitorRequestDraft] = []
+        for item in items {
+            guard item.start == cursor, item.end > item.start, item.end <= range.upperBound,
+                  !item.key.isEmpty, !item.key.contains(where: \.isNewline),
+                  let text = String(bytes: bytes[item.start..<item.end], encoding: .utf8) else { return [] }
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: item.key), title: item.key, content: .literal(text)))
+            cursor = item.end
+            if cursor < range.upperBound {
+                guard range.upperBound - cursor >= 2, bytes[cursor] == 10, bytes[cursor + 1] == 10 else { return [] }
+                cursor += 2
+            }
+        }
+        return items.last?.end == range.upperBound ? drafts : []
     }
 
     private func bodyText(embeddedJSON: Bool) -> String {
@@ -1152,6 +1206,7 @@ fileprivate struct WireEvent: Decodable {
     let conversationStart: Bool?
     let incomplete: Bool?
     let requestSpans: LossySpans?
+    let contextSources: LossyContextSources?
 
     enum CodingKeys: String, CodingKey {
         case component, time, type, payload, truncated, incomplete
@@ -1159,6 +1214,15 @@ fileprivate struct WireEvent: Decodable {
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
         case requestSpans = "request_spans"
+        case contextSources = "context_sources"
+    }
+}
+
+fileprivate struct LossyContextSources: Decodable {
+    let values: [ModelMonitorContextSource]?
+
+    init(from decoder: Decoder) throws {
+        values = try? decoder.singleValueContainer().decode([ModelMonitorContextSource].self)
     }
 }
 
@@ -1203,7 +1267,8 @@ fileprivate extension ModelMonitorEvent {
         self.init(component: wire.component, callID: wire.callID, time: Self.parseTime(wire.time), kind: kind, payload: wire.payload,
                   truncated: wire.truncated ?? false, conversationID: wire.conversationID,
                   conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
-                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) })
+                   requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) },
+                   contextSources: wire.contextSources?.values ?? [])
     }
 
     static func parseTime(_ text: String) -> Date? {

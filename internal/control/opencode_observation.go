@@ -30,6 +30,7 @@ type openCodeObservation struct {
 	Incomplete        bool                          `json:"incomplete,omitempty"`
 	RequestMessages   []modelmonitor.RequestMessage `json:"request_messages,omitempty"`
 	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
+	ContextSources    []modelmonitor.ContextSource  `json:"context_sources,omitempty"`
 	RequestSettings   *openCodeRequestSettings      `json:"request_settings,omitempty"`
 }
 
@@ -92,7 +93,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true, "supports_context_sources": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -121,6 +122,20 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	// remains usable without optional structural metadata.
 	if in.Text != originalText {
 		in.RequestSpans = nil
+		in.ContextSources = nil
+	}
+	for i := range in.ContextSources {
+		source := &in.ContextSources[i]
+		if cleanOpenCodeSetting(source.Source, secrets) != source.Source {
+			in.ContextSources = nil
+			break
+		}
+		for _, item := range source.Items {
+			if cleanOpenCodeSetting(item.Key, secrets) != item.Key {
+				source.Items = nil
+				break
+			}
+		}
 	}
 	body := map[string]any{"text": in.Text}
 	if settings := in.RequestSettings; in.Type == "request" && settings != nil {
@@ -143,7 +158,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	}
 	assignment := modelmonitor.OpenCodeAssignment{RunID: run, AttemptID: attempt, Fence: fence, SessionID: session}
 	modelmonitor.PublishOpenCodeFor(in.Generation, assignment, in.FirstPrimarySend, modelmonitor.Event{CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
-		ConversationID: in.ConversationID, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans})
+		ConversationID: in.ConversationID, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans, ContextSources: in.ContextSources})
 	w.WriteHeader(http.StatusNoContent)
 }
 

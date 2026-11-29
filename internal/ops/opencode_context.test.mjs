@@ -228,12 +228,12 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     let deliver, count = 2, supportSpans = true, supportFresh = true, supportSettings = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(supportSettings ? { supports_request_settings: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}) })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}), ...(supportSettings ? { supports_request_settings: true } : {}), ...(url.includes("/sparse-session/") ? { supports_sparse_request_spans: true } : {}), ...(!url.includes("/old-provenance/") ? { supports_context_sources: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
     }
-    cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) } })
+    cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, agent: { get: async () => ({ data: { system: "始" } }) } })
     const body = '{"messages":[{"role":"user","content":"question"}],"model":"wire-model","tools":[{"name":"code_mode"}],"reasoning_effort":"low"}'
     const output = '{"choices":[{"message":{"role":"assistant","content":"answer"}}]}'
     const request = new Request("https://example.invalid/v1/chat/completions", { method: "POST", body })
@@ -345,6 +345,63 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.deepEqual(first.request_spans, [{ role: "tool_result", start: 13, end: Buffer.byteLength(first.text), complete: true }])
     assert.ok(observations.some(body => body.call_id === first.call_id && body.text === "assistant:\n" + largeResult && !body.incomplete && !body.truncated))
     assert.equal(observations.filter(body => body.type === "response" && body.incomplete).length, 0)
+
+    const snapshots = [
+      ["provenance-http", "環\n\n境"],
+      ["provenance-ws", "環\n\n境"],
+      ["old-provenance", "環\n\n境"],
+      ["different-wire", "環\n\n変更"],
+      ["redacted-wire", "環\n\nfixture-only"],
+      ["missing-wire-input", "環\n\n境"],
+      ["different-model", "環\n\n境"],
+      ["ambiguous-draft", "環\n\n境"],
+    ]
+    const priorCount = count
+    count += snapshots.length
+    const withSources = new Promise(resolve => { deliver = resolve })
+    for (const [sessionID, instruction] of snapshots) {
+      const draftText = sessionID === "different-wire" ? "環\n\n境" : instruction
+      const system = [
+        { type: "text", text: "始" },
+        { type: "text", text: "# Your Model\nUnmarked, not evidence of origin" },
+        { type: "text", text: "Stale before later context callback" },
+      ]
+      const draft = { ...event, sessionID, agent: "agent", system }
+      hooks.get("context")(draft)
+      if (sessionID === "ambiguous-draft") hooks.get("context")(draft)
+      system[2] = { type: "text", text: draftText, metadata: { experimental: { instructions: draftText.split("\n\n").map((text, i) => ({ key: ["core/codemode", "core/environment"][i], text })) } } }
+      const expected = structuredClone(system)
+      await hooks.get("model.request")(draft)
+      assert.deepEqual(draft.system, expected)
+      const wireText = [system[0].text, system[1].text, instruction].join("\n")
+      const outbound = { ...draft, model: sessionID === "different-model" ? { ...draft.model, id: "other" } : draft.model }
+      if (sessionID === "provenance-http") {
+        const body = JSON.stringify({ messages: [{ role: "system", content: wireText }, { role: "user", content: sessionID }] })
+        const request = new Request("https://example.invalid/v1/chat/completions", { method: "POST", body })
+        hooks.get("http.request")({ ...outbound, request })
+        assert.equal(await request.text(), body)
+      } else {
+        const frame = JSON.stringify({ type: "response.create", instructions: wireText, input: sessionID === "missing-wire-input" ? undefined : sessionID })
+        const send = { ...outbound, frame }
+        hooks.get("experimental.ws.send")(send)
+        assert.equal(send.frame, frame)
+      }
+    }
+    const sourceEvents = (await Promise.race([withSources, new Promise((_, reject) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => reject(new Error("source observation timed out")), 2000)
+    })])).slice(priorCount)
+    assert.equal(sourceEvents.filter(input => input.context_sources).length, 2)
+    for (const sessionID of ["provenance-http", "provenance-ws"]) {
+      const input = sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
+      const bytes = Buffer.from(input.text)
+      const [agent, instructions] = input.context_sources
+      assert.deepEqual(agent, { source: "agent system", start: 8, end: 11 })
+      assert.equal(instructions.source, "instructions")
+      assert.equal(bytes.subarray(instructions.start, instructions.end).toString(), "環\n\n境")
+      assert.deepEqual(instructions.items.map(({ key, start, end }) => [key, bytes.subarray(start, end).toString()]), [["core/codemode", "環"], ["core/environment", "境"]])
+      assert.deepEqual(input.context_sources.map(({ source }) => source), ["agent system", "instructions"])
+    }
   } finally {
     clearTimeout(timer)
     cleanup?.()

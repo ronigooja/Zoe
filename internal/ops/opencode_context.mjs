@@ -95,7 +95,7 @@ export function requestCapture(body) {
   if (typeof items !== "string" && !Array.isArray(items)) return { text: undefined, incomplete: true }
   const blocks = []
   let incomplete = false
-  const add = (role, text, label = role, verified = true) => blocks.push({ role, text, label, verified })
+  const add = (role, text, label = role, verified = true, systemParts) => blocks.push({ role, text, label, verified, systemParts })
   const unavailable = () => {
     incomplete = true
     add(null, "[Model content unavailable]", null, false)
@@ -108,7 +108,7 @@ export function requestCapture(body) {
     incomplete ||= !fullyObserved || unfinished(status)
     add("tool_call", text, "Tool call", verified)
   }
-  function addText(role, value, label = role, status) {
+  function addText(role, value, label = role, status, privileged = false) {
     const structured = structuredText(value)
     const verified = !unfinished(status) && structured !== undefined
     const text = structured ?? textOf(value)
@@ -117,7 +117,11 @@ export function requestCapture(body) {
     const fullyObserved = structured !== undefined || (Array.isArray(value) && value.every(part =>
       attachmentTypes.has(part?.type) || structuredText([part]) !== undefined))
     incomplete ||= !fullyObserved || unfinished(status)
-    if (text || tool) add(role, text, label, verified)
+    // Preserve the wire's text-part boundaries for exact attribution. A
+    // flattened content array alone could hide a changed part boundary.
+    const systemParts = privileged && verified && systemRole(role) ? (typeof value === "string" ? [value] :
+      value.every(part => ["text", "input_text"].includes(part.type)) ? value.map(part => part.text) : undefined) : undefined
+    if (text || tool) add(role, text, label, verified, systemParts)
   }
   const referenced = referencesContext(body)
   if (referenced) {
@@ -125,7 +129,7 @@ export function requestCapture(body) {
     add(null, "[This request references earlier context not sent in this call.]", null, false)
   }
   if (chat && (body.input != null || body.instructions != null)) unavailable()
-  if (!chat && body.instructions != null && body.instructions !== "") addText("system", body.instructions)
+  if (!chat && body.instructions != null && body.instructions !== "") addText("system", body.instructions, "system", undefined, typeof body.instructions === "string")
   if (typeof items === "string") {
     add("user", items)
   } else for (const item of items) {
@@ -135,7 +139,7 @@ export function requestCapture(body) {
     } else if (!chat && ["function_call_output", "custom_tool_call_output"].includes(item?.type)) {
       addText("tool_result", item.output, "Tool result", item.status)
     } else if (roles.has(item?.role) && (item.type == null || item.type === "message")) {
-      if (item.content != null) addText(item.role, item.content, item.role, item.status)
+      if (item.content != null) addText(item.role, item.content, item.role, item.status, item.refusal == null && item.audio == null && item.tool_calls == null && item.function_call == null)
       else if (item.refusal == null && item.audio == null && item.tool_calls == null && item.function_call == null && item.role !== "assistant") unavailable()
       if (item.refusal != null) addText(item.role, item.refusal, item.role, item.status)
       if (item.audio != null) add(null, "[non-text attachment]", null, false)
@@ -182,6 +186,68 @@ export function requestSpans(blocks, redacted, secrets, sparse = false) {
   }
   if (index !== blocks.length || offset !== redacted.length) spans.length = prefix
   return spans.length ? spans : undefined
+}
+
+const systemRole = role => role === "system" || role === "developer"
+const contextItemKey = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._/-]*$/u
+
+function contextSnapshot(system) {
+  if (!Array.isArray(system) || !system.length || system.some(part => part?.type !== "text" || typeof part.text !== "string" || !part.text)) return undefined
+  return system.map(({ text, metadata }) => {
+    // v2.4.1 explicitly supplies the named instruction sources. Do not assign
+    // an origin from a heading, part index, missing metadata, or model ID.
+    const instructions = metadata?.experimental?.instructions
+    if (Array.isArray(instructions) && instructions.length && instructions.every(item => typeof item?.text === "string") &&
+      instructions.map(item => item.text).join("\n\n") === text) {
+      return { text, source: "instructions", items: instructions.map(({ key, text }) => ({ key, text })) }
+    }
+    return { text }
+  })
+}
+
+function contextSources(parts, blocks, spans, secrets) {
+  if (!parts?.some(part => part.source) || !spans?.length) return undefined
+  let leading = 0
+  while (systemRole(blocks[leading]?.role)) {
+    if (!blocks[leading].systemParts) return undefined
+    leading++
+  }
+  // Match the entire leading system projection, not text found by substring
+  // search. OpenCode joins adjacent system parts with a single newline in
+  // provider strings; the indexed wire text also separates text parts by LF.
+  const separate = leading === parts.length && parts.every(({ text }, index) => blocks[index].systemParts?.length === 1 && text === blocks[index].systemParts[0])
+  const wireParts = leading === 1 ? blocks[0].systemParts : undefined
+  const joined = wireParts?.length === 1 ? parts.map(({ text }) => text).join("\n") === wireParts[0] :
+    wireParts?.length === parts.length && parts.every(({ text }, index) => text === wireParts[index])
+  if (!separate && !joined) return undefined
+
+  const sources = []
+  let offset = 0
+  for (const [index, part] of parts.entries()) {
+    const wireIndex = separate ? index : 0
+    const span = spans[wireIndex]
+    const block = blocks[wireIndex]
+    const partBytes = encoder.encode(part.text).length
+    const start = (span?.start ?? 0) + (separate ? 0 : offset)
+    const end = start + partBytes
+    offset += partBytes + 1
+    if (!part.source || !span?.complete || span.role !== block.role || end > span.end || clean(block.text, secrets) !== block.text ||
+      new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoder.encode(block.text)) !== block.text) continue
+
+    const source = { start, end, source: part.source }
+    if (part.items?.every(({ key, text }) => typeof key === "string" && contextItemKey.test(key) && clean(key, secrets) === key && text) &&
+      new Set(part.items.map(({ key }) => key)).size === part.items.length) {
+      let itemStart = start
+      source.items = part.items.map(({ key, text }) => {
+        const itemEnd = itemStart + encoder.encode(text).length
+        const item = { start: itemStart, end: itemEnd, key }
+        itemStart = itemEnd + 2
+        return item
+      })
+    }
+    if (clean(part.source, secrets) === part.source) sources.push(source)
+  }
+  return sources.length ? sources : undefined
 }
 
 function legacyRequestMessages(blocks, text, secrets) {
@@ -348,6 +414,7 @@ export default {
     const sockets = new Map()
     const leases = new Map()
     const primarySends = new Set()
+    const contexts = new Map()
     const uploads = new Map()
     const uploadFailures = new Map()
     let failureReport
@@ -382,7 +449,7 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings } = value
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources } = value
         return generation && boot && run_id && attempt_id && fence ? {
           fields: { generation, boot, run_id, attempt_id, fence },
           conversationMetadata: conversation_metadata === true,
@@ -390,6 +457,7 @@ export default {
           sparseRequestSpans: supports_sparse_request_spans === true,
           freshConversation: supports_fresh_model_conversation === true,
           requestSettings: supports_request_settings === true,
+          contextSources: supports_context_sources === true,
         } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
@@ -411,7 +479,7 @@ export default {
       })
       uploads.set(session, pending)
     }
-    function publish(call, type, value, incomplete = false, blocks, settings) {
+    function publish(call, type, value, incomplete = false, blocks, settings, parts) {
       if (!call || stop.signal.aborted) return
       const text = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
       const metadata = call.lease.conversationMetadata
@@ -425,6 +493,10 @@ export default {
       if ((call.lease.requestSpans || call.lease.sparseRequestSpans) && type === "request" && blocks) {
         const spans = requestSpans(blocks, text, secrets, call.lease.sparseRequestSpans)
         if (spans) body.request_spans = spans
+        if (body.first_primary_send && call.lease.contextSources) {
+          const sources = contextSources(parts, blocks, spans, secrets)
+          if (sources) body.context_sources = sources
+        }
       } else if (metadata && type === "request" && blocks && !incomplete) {
         const messages = legacyRequestMessages(blocks, text, secrets)
         if (messages) body.request_messages = messages
@@ -439,15 +511,63 @@ export default {
     function startCall(session, kind, lease, firstPrimary) {
       return { id: id(), lease, session, conversation: conversationID(session, kind), firstPrimary }
     }
-    function publishRequest(call, body) {
+    function publishRequest(call, body, parts) {
       const captured = object(body) ? requestCapture(body) : undefined
+      // Only compare supported standalone wire shapes with no alternate or
+      // conflicting system channel and no references to earlier input.
+      const comparable = captured && !referencesContext(body) && (body.type === undefined || body.type === "response.create") &&
+        !["system", "systemInstruction", "system_instruction"].some(key => Object.hasOwn(body, key)) &&
+        !(Array.isArray(body.messages) && (body.input != null || body.instructions != null))
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
-        call.lease.requestSettings ? requestSettings(body, secrets) : undefined)
+        call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined)
+    }
+    try {
+      await ctx.session.hook("context", event => {
+        const { sessionID, agent, model } = event
+        if (primarySends.has(sessionID)) return
+        // A second draft before the first send has no exposed per-call ID
+        // with which to disambiguate the observation.
+        if (contexts.has(sessionID)) { contexts.set(sessionID, undefined); return }
+        contexts.set(sessionID, { scope: socketKey({ sessionID, kind: "primary", model }), agent, draft: new WeakRef(event) })
+      })
+      await ctx.session.hook("model.request", async event => {
+        if (event.kind !== "primary") return
+        const { sessionID, agent } = event
+        const pending = contexts.get(sessionID)
+        const draft = pending?.draft?.deref()
+        if (!draft || pending.agent !== agent || pending.scope !== socketKey(event)) {
+          if (contexts.has(sessionID)) contexts.set(sessionID, undefined)
+          return
+        }
+        try {
+          // Inspect the final draft after all context callbacks have run.
+          const snapshot = contextSnapshot(draft.system)
+          delete pending.draft
+          if (!snapshot) return
+          const first = snapshot[0]
+          // The selected agent's effective system is source evidence only
+          // when the entire first hook part exactly equals that definition.
+          if (!first.source && ctx.agent?.get) {
+            try {
+              const { data } = await ctx.agent.get({ agentID: agent })
+              if (data?.system === first.text) first.source = "agent system"
+            } catch {} // An unavailable agent definition says nothing about the origin.
+          }
+          if (contexts.get(sessionID) === pending) pending.snapshot = snapshot
+        } catch { delete pending.draft } // Bad hook metadata must not alter dispatch.
+      })
+    } catch {} // Older hosts can still observe transport without this hook.
+    function takeContext(event, firstPrimary) {
+      if (!firstPrimary) return undefined
+      const found = contexts.get(event.sessionID)
+      contexts.delete(event.sessionID)
+      return found && found.agent === event.agent && found.scope === socketKey(event) ? found.snapshot : undefined
     }
     await ctx.session.hook("http.request", event => {
       try {
         const { request, sessionID } = event
         const firstPrimary = firstPrimarySend(sessionID, event.kind)
+        const parts = takeContext(event, firstPrimary)
         let stream
         try { stream = request.clone().body } catch {}
         const signal = AbortSignal.any([stop.signal, request.signal])
@@ -460,7 +580,9 @@ export default {
             const complete = stream && await readBody(stream, signal, text => { body += text }, true)
             if (complete) value = JSON.parse(body)
           } catch {}
-          publishRequest(call, value)
+          // A later hook changing the request object makes this observation
+          // insufficient for attribution, even if the original matched.
+          publishRequest(call, value, event.request === request ? parts : undefined)
           return call
         }).catch(() => undefined)
         http.set(request, ready)
@@ -497,12 +619,15 @@ export default {
         const frame = event.frame
         const session = event.sessionID
         const firstPrimary = firstPrimarySend(session, event.kind)
+        const parts = takeContext(event, firstPrimary)
         const ready = lease(session).then(active => {
           if (!active) return
           const call = startCall(session, event.kind, active, firstPrimary)
           let value
           try { value = JSON.parse(frame) } catch {}
-          publishRequest(call, value)
+          // Drop provenance if a later replacement is visible. The native
+          // send hook itself is not a transport acknowledgement.
+          publishRequest(call, value, event.frame === frame ? parts : undefined)
           return call
         }).catch(() => undefined)
         const call = { ready, output: responseText() }
@@ -521,6 +646,6 @@ export default {
         finishSocket(call, false)
       } catch {}
     })
-    return () => { stop.abort(); uploads.clear(); leases.clear(); sockets.clear(); primarySends.clear(); reportFailures() }
+    return () => { stop.abort(); uploads.clear(); leases.clear(); sockets.clear(); primarySends.clear(); contexts.clear(); reportFailures() }
   },
 }

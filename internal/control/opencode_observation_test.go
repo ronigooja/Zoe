@@ -129,7 +129,7 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 		t.Fatalf("GET: %d", w.Code)
 	}
 	var caps map[string]json.RawMessage
-	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["supports_sparse_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" || string(caps["supports_fresh_model_conversation"]) != "true" || string(caps["supports_request_settings"]) != "true" {
+	if err := json.Unmarshal(w.Body.Bytes(), &caps); err != nil || string(caps["supports_request_spans"]) != "true" || string(caps["supports_sparse_request_spans"]) != "true" || string(caps["conversation_metadata"]) != "true" || string(caps["supports_fresh_model_conversation"]) != "true" || string(caps["supports_request_settings"]) != "true" || string(caps["supports_context_sources"]) != "true" {
 		t.Fatal("GET did not advertise request spans separately")
 	}
 	var in openCodeObservation
@@ -234,6 +234,8 @@ func TestOpenCodeFreshBinding(t *testing.T) {
 		{"rotated", "rotation", false},
 		{"terminated", "termination", false},
 		{"missing authoritative evidence", "unverified", false},
+		{"redacted text cannot use offsets", "redacted text", true},
+		{"redacted key cannot be published", "redacted key", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, closeStore := taskEntriesTestServer(t)
@@ -259,8 +261,25 @@ func TestOpenCodeFreshBinding(t *testing.T) {
 				}
 			}
 			post := func(session string, first bool, conversation string) *httptest.ResponseRecorder {
-				obs := openCodeObservation{Boot: modelObservationBoot, Generation: modelmonitor.OpenCodeGeneration(), RunID: run, AttemptID: attempt, Fence: 1, CallID: strings.Repeat("a", 32), Type: "request", Text: "captured", ConversationID: conversation, ConversationStart: true, FirstPrimarySend: first}
+				text := "system:\n始\n環\n\n境"
+				key := "core/codemode"
+				if tc.beforeClaim == "redacted text" {
+					text += " fixture-credential"
+				}
+				if tc.beforeClaim == "redacted key" {
+					key = "core/fixture-credential"
+				}
+				obs := openCodeObservation{Boot: modelObservationBoot, Generation: modelmonitor.OpenCodeGeneration(), RunID: run, AttemptID: attempt, Fence: 1, CallID: strings.Repeat("a", 32), Type: "request", Text: text, ConversationID: conversation, ConversationStart: true, FirstPrimarySend: first,
+					RequestSpans: []modelmonitor.RequestSpan{{Role: "system", Start: 8, End: len(text), Complete: true}},
+					ContextSources: []modelmonitor.ContextSource{
+						{Start: 8, End: 11, Source: "agent system"},
+						{Start: 12, End: len(text), Source: "instructions", Items: []modelmonitor.ContextSourceItem{
+							{Start: 12, End: 15, Key: key}, {Start: 17, End: len(text), Key: "core/environment"},
+						}},
+					},
+				}
 				r := httptest.NewRequest("POST", "/", bytes.NewReader(raw(obs)))
+				r.Header.Set("Authorization", "Bearer fixture-credential")
 				r.SetPathValue("session_id", session)
 				r = r.WithContext(context.WithValue(r.Context(), runnerPrincipalKey{}, contracts.RunnerPrincipal{RunnerID: "runner", Scopes: []string{"runner:control:read"}}))
 				w := httptest.NewRecorder()
@@ -276,6 +295,23 @@ func TestOpenCodeFreshBinding(t *testing.T) {
 				case item := <-sub.Events:
 					if item.Event.ConversationStart != wantStart {
 						t.Fatalf("conversation_start: got %v, want %v", item.Event.ConversationStart, wantStart)
+					}
+					sources := item.Event.ContextSources
+					if !wantStart || tc.beforeClaim == "redacted text" {
+						if len(sources) != 0 {
+							t.Fatal("published provenance without a usable verified start")
+						}
+					} else {
+						if len(sources) != 2 || sources[0].Source != "agent system" || sources[1].Source != "instructions" {
+							t.Fatalf("unexpected sources: %#v", sources)
+						}
+						wantItems := 2
+						if tc.beforeClaim == "redacted key" {
+							wantItems = 0
+						}
+						if len(sources[1].Items) != wantItems || bytes.Contains(item.Event.Payload, []byte("context_sources")) || bytes.Contains(raw(item.Event), []byte("fixture-credential")) {
+							t.Fatal("provenance changed payload or bypassed filtering")
+						}
 					}
 				case <-time.After(time.Second):
 					t.Fatal("missing OpenCode event")

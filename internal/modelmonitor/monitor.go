@@ -22,6 +22,7 @@ type Event struct {
 	Incomplete        bool             `json:"incomplete,omitempty"`
 	RequestMessages   []RequestMessage `json:"-"`
 	RequestSpans      []RequestSpan    `json:"request_spans,omitempty"`
+	ContextSources    []ContextSource  `json:"context_sources,omitempty"`
 }
 
 type Subscription struct {
@@ -235,6 +236,8 @@ func publish(generation uint64, fenced bool, e Event, assignment OpenCodeAssignm
 		e.Payload = append(json.RawMessage(nil), e.Payload...)
 	}
 	validateConversation(&e)
+	sources := validatedContextSources(e)
+	e.ContextSources = nil
 	registry.Lock()
 	defer registry.Unlock()
 	if fenced && generation != registry.generation {
@@ -245,6 +248,9 @@ func publish(generation uint64, fenced bool, e Event, assignment OpenCodeAssignm
 		if current, ok := registry.openCodeFresh[assignment.RunID]; ok && current == assignment {
 			delete(registry.openCodeFresh, assignment.RunID)
 			e.ConversationStart = firstPrimarySend && e.ConversationID != ""
+			if e.ConversationStart {
+				e.ContextSources = sources
+			}
 		}
 	}
 	enqueue(Item{Event: e})
