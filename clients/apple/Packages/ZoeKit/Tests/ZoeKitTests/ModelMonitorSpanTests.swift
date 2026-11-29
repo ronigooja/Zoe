@@ -20,6 +20,34 @@ final class ModelMonitorSpanTests: XCTestCase {
         return (text, spans)
     }
 
+    private enum Part {
+        case literal(String)
+        case block(role: String, content: String, complete: Bool)
+    }
+
+    private func sparse(_ parts: [Part]) -> (text: String, spans: [ModelMonitorSpan]) {
+        var text = ""
+        var spans: [ModelMonitorSpan] = []
+        for part in parts {
+            switch part {
+            case let .literal(value):
+                text += value
+            case let .block(role, content, complete):
+                let label = role == "tool_call" ? "Tool call" : role == "tool_result" ? "Tool result" : role
+                text += label + ":\n"
+                let start = text.utf8.count
+                text += content
+                spans.append(ModelMonitorSpan(role: role, start: start, end: text.utf8.count, complete: complete))
+            }
+        }
+        return (text, spans)
+    }
+
+    private func sparseEvent(_ text: String, spans: [ModelMonitorSpan]?, truncated: Bool = false) -> ModelMonitorEvent {
+        ModelMonitorEvent(component: "opencode_context", callID: "sparse", time: nil, kind: .request,
+                          payload: .object(["text": .string(text)]), truncated: truncated, conversationID: "conv", requestSpans: spans)
+    }
+
     private func event(id callID: String, kind: ModelMonitorEventKind = .request, conversation: String? = "conv",
                        truncated: Bool = false, incomplete: Bool = false, text: String, spans: [ModelMonitorSpan]?) -> ModelMonitorEntry {
         ModelMonitorEntry(id: 0, kind: .event(ModelMonitorEvent(
@@ -137,6 +165,69 @@ final class ModelMonitorSpanTests: XCTestCase {
         let round = build([("user", "u", true), ("tool_call", longRead, true)])
         let value = eventValue(event(id: "v", text: round.text, spans: round.spans))
         XCTAssertEqual(value.readableText(embeddedJSON: false), round.text)
+    }
+
+    func testKnownToolJSONRendersAfterUnknownMalformedFragment() {
+        let (text, spans) = sparse([
+            .block(role: "user", content: "hi", complete: true),
+            .literal("\n\nTool result:\n{\"partial\":["),
+            .literal("\n\n"),
+            .block(role: "tool_result", content: longResult, complete: true),
+            .literal("\n\n"),
+            .block(role: "assistant", content: "ok", complete: true),
+        ])
+        let value = sparseEvent(text, spans: spans)
+        XCTAssertEqual(value.requestSpans, spans)
+        XCTAssertEqual(value.readableText(embeddedJSON: true),
+                       "user:\nhi\n\nTool result:\n{\"partial\":[\n\nTool result:\nfiles:\n  - name: one.txt\n    size: 11\n  - name: two.txt\n    size: 22\nok: true\n\nassistant:\nok")
+    }
+
+    func testSparseSpansKeepUTF8BytesLiteralAndDoNotDuplicateText() throws {
+        let (text, spans) = sparse([
+            .literal("Tool result:\nÄ{\"x\":"),
+            .literal("\n\n"),
+            .block(role: "user", content: "日本語 ✓", complete: true),
+            .literal("\n\n"),
+            .block(role: "assistant", content: "é\n🙂", complete: true),
+        ])
+        let value = sparseEvent(text, spans: spans)
+        XCTAssertEqual(value.requestSpans, spans)
+        XCTAssertEqual(value.readableText(embeddedJSON: false), text)
+        XCTAssertEqual(value.readableText(embeddedJSON: true), "Tool result:\nÄ{\"x\":\n\nuser:\n日本語 ✓\n\nassistant:\né\n🙂")
+        XCTAssertEqual(value.readableText(embeddedJSON: true).components(separatedBy: "日本語").count, 2)
+
+        let copy = try XCTUnwrap(value.formattedPayload)
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: Data(copy.utf8)), .object(["text": .string(text)]))
+    }
+
+    func testLiteralGapBetweenStructuredSpansIsShownVerbatim() {
+        let (text, spans) = sparse([
+            .block(role: "user", content: "hi", complete: true),
+            .literal("\n\nTool call:\n{\"name\":\"read\",\"args\":["),
+            .literal("\n\n"),
+            .block(role: "tool_call", content: longRead, complete: true),
+            .literal("\n\n"),
+            .block(role: "assistant", content: "ok", complete: true),
+        ])
+        let value = sparseEvent(text, spans: spans)
+        XCTAssertEqual(value.requestSpans, spans)
+        XCTAssertEqual(value.readableText(embeddedJSON: true),
+                       "user:\nhi\n\nTool call:\n{\"name\":\"read\",\"args\":[\n\nTool call:\nread\nlines:\n  - 1\n  - 2\n  - 3\nmode: full\npath: /fixture/one.txt\n\nassistant:\nok")
+    }
+
+    func testSparseSpanHeadersAndOrderingAreVerifiedExactly() {
+        let (text, good) = sparse([
+            .block(role: "user", content: "a", complete: true),
+            .literal("\n\n"),
+            .block(role: "assistant", content: "b", complete: true),
+        ])
+        let wrongHeader = good.map { $0.role == "assistant" ? ModelMonitorSpan(role: "tool", start: $0.start, end: $0.end, complete: true) : $0 }
+        let outOfOrder = [good[1], good[0]]
+        let missingSeparator = [good[0], ModelMonitorSpan(role: "assistant", start: good[0].end + 6, end: good[1].end, complete: true)]
+        for spans in [wrongHeader, outOfOrder, missingSeparator] {
+            XCTAssertNil(sparseEvent(text, spans: spans).requestSpans, "invalid sparse spans must be dropped: \(spans)")
+        }
+        XCTAssertEqual(sparseEvent(text, spans: good).requestSpans, good)
     }
 
     // MARK: Malformed offsets and UTF-8

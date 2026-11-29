@@ -39,14 +39,14 @@ public struct ModelMonitorSpan: Equatable, Sendable {
             guard roles.contains(span.role), span.start >= 0, span.start <= span.end, span.end <= bytes.count,
                   isBoundary(span.start, bytes), isBoundary(span.end, bytes) else { return nil }
             if !span.complete && (!truncated || index != spans.count - 1 || span.end != bytes.count || span.end == span.start) { return nil }
-            let from = previousEnd ?? 0
-            let expected = Array((previousEnd == nil ? "" : "\n\n").utf8) + Array((label(span.role) + ":\n").utf8)
-            guard span.start - from == expected.count, Array(bytes[from..<span.start]) == expected else { return nil }
+            let header = Array((label(span.role) + ":\n").utf8)
+            let headerStart = span.start - header.count
+            guard headerStart >= 0, Array(bytes[headerStart..<span.start]) == header else { return nil }
+            if let previousEnd, headerStart < previousEnd + 2 { return nil }
+            if headerStart > 0 {
+                guard headerStart >= 2, bytes[headerStart - 2] == 0x0A, bytes[headerStart - 1] == 0x0A else { return nil }
+            }
             previousEnd = span.end
-        }
-        if let end = previousEnd, end < bytes.count {
-            let tail = bytes[end...]
-            guard tail.starts(with: [0x0A, 0x0A]) || (truncated && tail.elementsEqual([0x0A])) else { return nil }
         }
         return spans
     }
@@ -450,20 +450,20 @@ public enum ModelMonitorPayloadText {
 
     /// Display text for span-backed request text. Complete blocks render with their heading and may show
     /// embedded JSON; an incomplete block and the unspanned tail stay raw, so partial JSON is never interpreted.
-    /// The tail follows the last span after exactly one `\n\n` separator; its heading is not reconstructed.
     public static func renderSpans(_ text: String, _ spans: [ModelMonitorSpan], embeddedJSON: Bool) -> String {
         let bytes = Array(text.utf8)
-        var parts: [String] = []
+        var output = ""
+        var cursor = 0
         for span in spans {
+            let header = "\(ModelMonitorSpan.label(span.role)):\n"
+            let headerStart = span.start - header.utf8.count
+            output += String(decoding: bytes[cursor..<headerStart], as: UTF8.self)
             let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
-            parts.append("\(ModelMonitorSpan.label(span.role)):\n\(renderBlock(span.role, content, complete: span.complete, embeddedJSON: embeddedJSON))")
+            output += header + renderBlock(span.role, content, complete: span.complete, embeddedJSON: embeddedJSON)
+            cursor = span.end
         }
-        if let last = spans.last {
-            var tail = bytes[last.end...]
-            if tail.starts(with: [0x0A, 0x0A]) { tail = tail.dropFirst(2) } else if tail.elementsEqual([0x0A]) { tail = tail.dropFirst() }
-            if !tail.isEmpty { parts.append(String(decoding: tail, as: UTF8.self)) }
-        }
-        return parts.joined(separator: "\n\n")
+        output += String(decoding: bytes[cursor...], as: UTF8.self)
+        return output
     }
 
     /// Complete tool blocks decode only as a whole: the block's own JSON, never a fragment inside its text. Incomplete or non-JSON
