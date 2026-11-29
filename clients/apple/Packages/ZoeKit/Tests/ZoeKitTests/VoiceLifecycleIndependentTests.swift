@@ -127,7 +127,7 @@ final class VoiceLifecycleIndependentTests: XCTestCase {
     @MainActor
     func testClientErrorPresentationHidesServerDetails() async {
         let model = ZoeAppModel(defaults: UserDefaults(suiteName: UUID().uuidString)!)
-        await model.refreshVoiceReadiness()
+        await model.refreshGeneralVoiceConfig()
         let visible = String(describing: model.voiceStatus)
         XCTAssertFalse(visible.contains("Server error"))
         XCTAssertFalse(visible.contains("quarantined until an operator"))

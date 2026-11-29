@@ -77,6 +77,7 @@ public struct MacSettingsView: View {
                 }
             }
             .formStyle(.grouped)
+            .task(id: model.connectionEpoch) { await model.refreshGeneralVoiceConfig() }
             .tabItem { Label("General", systemImage: "gearshape") }
 
             Form {
@@ -86,14 +87,14 @@ public struct MacSettingsView: View {
                     } else if let error = model.remoteControlError {
                         Text(error).font(.caption).foregroundStyle(.red)
                     } else {
-                        Text("Connect to Zoe to use remote control.", bundle: .module).foregroundStyle(.secondary)
+                        Text("Connect to Zoe to use extensions.", bundle: .module).foregroundStyle(.secondary)
                     }
                 } header: {
-                    Text("Remote control", bundle: .module)
+                    Text("Extensions", bundle: .module)
                 }
             }
             .formStyle(.grouped)
-            .tabItem { Label { Text("Remote control", bundle: .module) } icon: { Image(systemName: "dot.radiowaves.left.and.right") } }
+            .tabItem { Label { Text("Extensions", bundle: .module) } icon: { Image(systemName: "puzzlepiece.extension") } }
 
             Form {
                 Section("Server") {
@@ -163,7 +164,6 @@ public struct MacSettingsView: View {
         }
         .onAppear { address = model.serverAddress; refreshSilenceSeconds(); model.refreshSavedKeyText() }
         .onChange(of: model.silenceTimeoutSeconds) { _, _ in refreshSilenceSeconds() }
-        .task(id: model.connectionEpoch) { await model.refreshVoiceReadiness() }
     }
 
     private func applySilenceSeconds() {

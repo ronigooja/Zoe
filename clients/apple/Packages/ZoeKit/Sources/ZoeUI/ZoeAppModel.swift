@@ -68,7 +68,7 @@ public final class ZoeAppModel: ObservableObject {
     @Published public private(set) var newUISurfaceBehavior: NewUISurfaceBehavior
     private let defaults: UserDefaults
     private let continuousVoiceKey = "zoe.voice.continuous"
-    private var voiceReadinessRevision: UInt64 = 0
+    private var generalVoiceConfigRevision: UInt64 = 0
     private let pendingVoiceHangupKey = "zoe.voice.pendingGatewayHangups"
     private var api: APIClient?
     private var configuredKeyDigest: SHA256.Digest?
@@ -79,7 +79,7 @@ public final class ZoeAppModel: ObservableObject {
     private var streamBackoff: UInt64 = 1
     private var connectionGeneration = ConnectionGeneration()
 #if DEBUG
-    var voiceReadinessOverrideForTesting: (() async throws -> (VoiceConfig, VoicePoolStatus))?
+    var voiceConfigOverrideForTesting: (() async throws -> VoiceConfig)?
     func installVoiceConfigForTesting(_ config: VoiceConfig) { voiceConfig = config }
     var connectionAPIOverrideForTesting: ((URL, InstanceKey, String) throws -> APIClient)?
     var keyStoreOverrideForTesting: ((URL) throws -> any InstanceKeyStoring)?
@@ -745,36 +745,33 @@ public final class ZoeAppModel: ObservableObject {
         } catch {
             guard !remoteControlTerminating, isCurrentConnection(generation, sourceAPI: api),
                   instanceLineageID == identity, remoteControl == nil else { return }
-            remoteControlError = uiText("Remote control settings could not be loaded.")
+            remoteControlError = uiText("Extension settings could not be loaded.")
         }
     }
     #endif
-    public func refreshVoiceReadiness() async {
-        guard let api = try? configure() else { return }
+    func refreshGeneralVoiceConfig() async {
+        guard !Task.isCancelled, let api = try? configure() else { return }
         let generation = connectionGeneration.value
         let mediaEpoch = voiceMediaEpoch
-        voiceReadinessRevision &+= 1
-        let revision = voiceReadinessRevision
+        generalVoiceConfigRevision &+= 1
+        let revision = generalVoiceConfigRevision
         do {
-            let (nextConfig, nextPool) = try await fetchVoiceReadiness(api: api)
+            let nextConfig = try await fetchGeneralVoiceConfig(api: api)
             guard !Task.isCancelled, generation == connectionGeneration.value,
                   api === self.api, mediaEpoch == voiceMediaEpoch,
-                  revision == voiceReadinessRevision else { return }
+                  revision == generalVoiceConfigRevision else { return }
             voiceConfig = nextConfig
-            voicePoolStatus = nextPool
         } catch {
             // Settings readiness is advisory, not a media lifecycle observation.
             // Retain the last cache and actual call state on failure/cancellation.
         }
     }
 
-    private func fetchVoiceReadiness(api: APIClient) async throws -> (VoiceConfig, VoicePoolStatus) {
+    private func fetchGeneralVoiceConfig(api: APIClient) async throws -> VoiceConfig {
         #if DEBUG
-        if let override = voiceReadinessOverrideForTesting { return try await override() }
+        if let override = voiceConfigOverrideForTesting { return try await override() }
         #endif
-        async let config = api.voiceConfig()
-        async let pool = api.voicePoolStatus()
-        return try await (config, pool)
+        return try await api.voiceConfig()
     }
 
     public var effectiveVoice: String? { voiceConfig.map { $0.resolvedVoice(preferred: preferredVoice) } }
@@ -1222,11 +1219,10 @@ public final class ZoeAppModel: ObservableObject {
         guard self.api === api else { return }
         let generation = connectionGeneration.value
         let epoch = voiceMediaEpoch
-        let revision = voiceReadinessRevision
         let refresh = Task { [weak self] in
             guard let status = try? await api.voicePoolStatus(), let self,
                   generation == self.connectionGeneration.value, self.api === api,
-                  epoch == self.voiceMediaEpoch, revision == self.voiceReadinessRevision else { return }
+                  epoch == self.voiceMediaEpoch else { return }
             self.voicePoolStatus = status
         }
         #if DEBUG

@@ -15,20 +15,15 @@ private final class ReadinessKeyStore: InstanceKeyStoring, @unchecked Sendable {
 
 @MainActor
 final class VoiceReadinessTests: XCTestCase {
-    private func fixture(version: String = "v1") throws -> (VoiceConfig, VoicePoolStatus) {
+    private func fixture(version: String = "v1") throws -> VoiceConfig {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let config = try decoder.decode(VoiceConfig.self, from: Data("""
+        return try decoder.decode(VoiceConfig.self, from: Data("""
         {"version":"\(version)","gateway_dial_origin":"https://gateway.example","defaults":{"voice":"default","voice_mode":"","language_code":"auto"},
          "voices":[],"voice_modes":[],"languages":[],
          "webrtc":{"data_channel":{"label":"zoe","negotiated":true,"id":0},
          "receive_audio":true,"receive_video":false}}
         """.utf8))
-        let pool = try decoder.decode(VoicePoolStatus.self, from: Data("""
-        {"blocked":false,"reason_code":"","updated_at":"now","account_lease_identity":false,
-         "account_scoped_termination":false,"trusted_termination_evidence":false}
-        """.utf8))
-        return (config, pool)
     }
 
     private func model() throws -> ZoeAppModel {
@@ -48,42 +43,42 @@ final class VoiceReadinessTests: XCTestCase {
     func testSuccessAndFailureDoNotChangeActiveOrConnectingMedia() async throws {
         let model = try model()
         let next = try fixture()
-        model.voiceReadinessOverrideForTesting = { next }
-        await model.refreshVoiceReadiness() // Configure the connection before installing media.
-        XCTAssertEqual(model.voiceConfig, next.0)
+        model.voiceConfigOverrideForTesting = { next }
+        await model.refreshGeneralVoiceConfig() // Configure the connection before installing media.
+        XCTAssertEqual(model.voiceConfig, next)
         let api = try APIClient(serverURL: URL(string: model.serverAddress)!)
         let session = try voiceDialFixture("active", generation: 1)
         let epoch = model.installVoiceSessionForTesting(session, api: api)
-        await model.refreshVoiceReadiness()
+        await model.refreshGeneralVoiceConfig()
         XCTAssertEqual(model.voiceStatus, .active(sessionID: "active", mediaGeneration: 1))
-        model.voiceReadinessOverrideForTesting = { throw ZoeError.invalidResponse }
-        await model.refreshVoiceReadiness()
+        model.voiceConfigOverrideForTesting = { throw ZoeError.invalidResponse }
+        await model.refreshGeneralVoiceConfig()
         XCTAssertEqual(model.voiceStatus, .active(sessionID: "active", mediaGeneration: 1))
         XCTAssertTrue(model.canContinueVoiceAttemptForTesting(epoch))
         XCTAssertTrue(model.canEndVoiceSession)
         let connecting = try self.model()
-        connecting.voiceReadinessOverrideForTesting = { next }
-        await connecting.refreshVoiceReadiness()
+        connecting.voiceConfigOverrideForTesting = { next }
+        await connecting.refreshGeneralVoiceConfig()
         _ = connecting.beginVoiceAttemptForTesting()
-        await connecting.refreshVoiceReadiness()
+        await connecting.refreshGeneralVoiceConfig()
         XCTAssertEqual(connecting.voiceStatus, .connecting)
-        connecting.voiceReadinessOverrideForTesting = { throw ZoeError.invalidResponse }
-        await connecting.refreshVoiceReadiness()
+        connecting.voiceConfigOverrideForTesting = { throw ZoeError.invalidResponse }
+        await connecting.refreshGeneralVoiceConfig()
         XCTAssertEqual(connecting.voiceStatus, .connecting)
     }
 
     func testIdleFailureRetainsCacheAndLifecycle() async throws {
         let model = try model()
         let next = try fixture()
-        model.voiceReadinessOverrideForTesting = { next }
-        await model.refreshVoiceReadiness()
+        model.voiceConfigOverrideForTesting = { next }
+        await model.refreshGeneralVoiceConfig()
         // The first refresh configures the connection, which publishes .stopped.
         let before = model.voiceStatus
-        model.voiceReadinessOverrideForTesting = { throw ZoeError.invalidResponse }
-        await model.refreshVoiceReadiness()
+        model.voiceConfigOverrideForTesting = { throw ZoeError.invalidResponse }
+        await model.refreshGeneralVoiceConfig()
         XCTAssertEqual(model.voiceStatus, before)
-        XCTAssertEqual(model.voiceConfig, next.0)
-        XCTAssertEqual(model.voicePoolStatus, next.1)
+        XCTAssertEqual(model.voiceConfig, next)
+        XCTAssertNil(model.voicePoolStatus)
     }
 
     func testRefreshCannotApplyAcrossMediaTransitionOrCancellation() async throws {
@@ -91,14 +86,14 @@ final class VoiceReadinessTests: XCTestCase {
             let model = try model()
             let next = try fixture()
             let started = expectation(description: "readiness suspended")
-            var continuation: CheckedContinuation<(VoiceConfig, VoicePoolStatus), Error>?
-            model.voiceReadinessOverrideForTesting = {
+            var continuation: CheckedContinuation<VoiceConfig, Error>?
+            model.voiceConfigOverrideForTesting = {
                 try await withCheckedThrowingContinuation {
                     continuation = $0
                     started.fulfill()
                 }
             }
-            let task = Task { await model.refreshVoiceReadiness() }
+            let task = Task { await model.refreshGeneralVoiceConfig() }
             await fulfillment(of: [started], timeout: 2)
             let before = model.voiceStatus
             if cancel { task.cancel() }
@@ -117,43 +112,43 @@ final class VoiceReadinessTests: XCTestCase {
             let old = try fixture(version: "old")
             let next = try fixture(version: "new")
             let started = expectation(description: "old readiness suspended")
-            var continuation: CheckedContinuation<(VoiceConfig, VoicePoolStatus), Error>?
-            model.voiceReadinessOverrideForTesting = {
+            var continuation: CheckedContinuation<VoiceConfig, Error>?
+            model.voiceConfigOverrideForTesting = {
                 try await withCheckedThrowingContinuation {
                     continuation = $0
                     started.fulfill()
                 }
             }
-            let task = Task { await model.refreshVoiceReadiness() }
+            let task = Task { await model.refreshGeneralVoiceConfig() }
             await fulfillment(of: [started], timeout: 2)
             if switchConnection { model.serverAddress = "https://other-readiness.example" }
-            model.voiceReadinessOverrideForTesting = { next }
-            await model.refreshVoiceReadiness()
+            model.voiceConfigOverrideForTesting = { next }
+            await model.refreshGeneralVoiceConfig()
             continuation?.resume(returning: old)
             await task.value
-            XCTAssertEqual(model.voiceConfig, next.0)
-            XCTAssertEqual(model.voicePoolStatus, next.1)
+            XCTAssertEqual(model.voiceConfig, next)
+            XCTAssertNil(model.voicePoolStatus)
         }
     }
 
     func testRefreshCompletingAfterHangupCannotResetStoppedState() async throws {
         let model = try model()
         let initial = try fixture()
-        model.voiceReadinessOverrideForTesting = { initial }
-        await model.refreshVoiceReadiness()
+        model.voiceConfigOverrideForTesting = { initial }
+        await model.refreshGeneralVoiceConfig()
         let api = try APIClient(serverURL: URL(string: model.serverAddress)!)
         _ = model.installVoiceSessionForTesting(
             try voiceDialFixture("ending", generation: 1), api: api)
         model.voiceHangupOverrideForTesting = { _ in }
         let started = expectation(description: "readiness suspended before hangup")
-        var continuation: CheckedContinuation<(VoiceConfig, VoicePoolStatus), Error>?
-        model.voiceReadinessOverrideForTesting = {
+        var continuation: CheckedContinuation<VoiceConfig, Error>?
+        model.voiceConfigOverrideForTesting = {
             try await withCheckedThrowingContinuation {
                 continuation = $0
                 started.fulfill()
             }
         }
-        let task = Task { await model.refreshVoiceReadiness() }
+        let task = Task { await model.refreshGeneralVoiceConfig() }
         await fulfillment(of: [started], timeout: 2)
         await model.endVoiceSession()
         let endedStatus = model.voiceStatus
@@ -161,6 +156,6 @@ final class VoiceReadinessTests: XCTestCase {
         await task.value
         XCTAssertFalse(model.canEndVoiceSession)
         XCTAssertEqual(model.voiceStatus, endedStatus)
-        XCTAssertEqual(model.voiceConfig, initial.0)
+        XCTAssertEqual(model.voiceConfig, initial)
     }
 }
