@@ -45,6 +45,8 @@ Overview is the first tab; component tabs follow in a stable order, in two rows,
 
 The OpenCode tab alone shows `opencode_context`, pairing `Request` and `Reply` by call ID. Its events do not appear in Overview or the Worker tab.
 
+Worker request and reply cards identify the Runner-to-OpenCode prompt and the reply read from OpenCode as source information, not as a capture warning. The underlying event flags are unchanged.
+
 The live state (connecting, subscribing, live, idle) is shown in the native window title. The window body shows only states the user must act on or that explain missing data: reconnecting with a gap, ended with Retry, and rejected instance key. Gap markers, server-truncation markers, and the monitor-error and dropped-entry notices remain visible.
 
 Each event card shows one metadata row: `Request` or `Reply` as words (replies left, requests right), the component name as a pill, the time, and a short call ID that is unique among the displayed call IDs; the full call ID is available on hover and to accessibility. Metadata text is selectable for standard copy; the metadata has no copy action. The payload has its own copy action, which copies the complete formatted JSON and shows a brief confirmation only after the copy succeeds.

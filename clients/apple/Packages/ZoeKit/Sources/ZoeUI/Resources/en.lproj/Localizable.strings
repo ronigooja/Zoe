@@ -99,6 +99,8 @@
 "Events may be missing here." = "Events may be missing here.";
 "Truncated by Zoe" = "Truncated by Zoe";
 "Incomplete at source" = "Incomplete at source";
+"Sent to OpenCode" = "Sent to OpenCode";
+"Read from OpenCode" = "Read from OpenCode";
 "New conversation" = "New conversation";
 "Not monitoring" = "Not monitoring";
 "Connecting…" = "Connecting…";

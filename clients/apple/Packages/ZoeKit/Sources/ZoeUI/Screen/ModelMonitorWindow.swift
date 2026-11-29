@@ -543,12 +543,24 @@ private struct ModelMonitorEventRow: View {
         }
     }
 
+    private var workerSourceLabel: String? {
+        guard event.component == "worker" else { return nil }
+        switch event.kind {
+        case .request: return uiText("Sent to OpenCode")
+        case .response: return uiText("Read from OpenCode")
+        default: return nil
+        }
+    }
+
     @ViewBuilder private var payload: some View {
         if event.truncated {
             Label(uiText("Truncated by Zoe"), systemImage: "scissors")
                 .font(.caption).foregroundStyle(.orange)
         }
-        if event.incomplete {
+        if let workerSourceLabel {
+            Text(workerSourceLabel)
+                .font(.caption).foregroundStyle(.secondary)
+        } else if event.incomplete {
             Label(uiText("Incomplete at source"), systemImage: "questionmark.circle")
                 .font(.caption).foregroundStyle(.orange)
         }
