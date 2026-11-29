@@ -81,7 +81,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_fresh_model_conversation": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {

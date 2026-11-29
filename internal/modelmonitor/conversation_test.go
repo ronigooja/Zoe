@@ -50,7 +50,9 @@ func TestOpenCodeRequestSpansValidateAndCopyWithoutChangingPayload(t *testing.T)
 		{"unindexed tail", []RequestSpan{{"user", 6, 9, true}}, false, true},
 		{"partial tail", []RequestSpan{{"user", 6, 9, true}, {"tool_result", 24, 27, false}}, true, true},
 		{"wrong role", []RequestSpan{{"developer", 6, 9, true}}, false, false},
-		{"noncontiguous", []RequestSpan{{"tool_result", 24, 27, true}}, false, false},
+		{"leading gap", []RequestSpan{{"tool_result", 24, 27, true}}, false, true},
+		{"overlapping header", []RequestSpan{{"user", 6, 11, true}, {"tool_result", 24, 27, true}}, false, false},
+		{"invalid late span", []RequestSpan{{"user", 6, 9, true}, {"tool_result", 24, 26, true}}, false, false},
 		{"nonterminal partial", []RequestSpan{{"user", 6, 9, false}}, true, false},
 		{"unmarked truncation", []RequestSpan{{"user", 6, 9, true}, {"tool_result", 24, 27, false}}, false, false},
 		{"mid-code-point", []RequestSpan{{"user", 6, 8, true}}, false, false},
@@ -59,12 +61,13 @@ func TestOpenCodeRequestSpansValidateAndCopyWithoutChangingPayload(t *testing.T)
 	} {
 		Publish(Event{Component: "opencode_context", CallID: "call", Type: "request", Time: time.Now(), Payload: payload,
 			Truncated: tc.truncated, RequestSpans: tc.spans})
+		firstRole := tc.spans[0].Role
 		tc.spans[0].Role = "changed after publish"
 		e := (<-s.Events).Event
 		if string(e.Payload) != string(payload) || e.Truncated != tc.truncated || e.Incomplete {
 			t.Fatalf("%s: optional spans changed payload or flags", tc.name)
 		}
-		if tc.valid && (len(e.RequestSpans) != len(tc.spans) || e.RequestSpans[0].Role != "user") || !tc.valid && len(e.RequestSpans) != 0 {
+		if tc.valid && (len(e.RequestSpans) != len(tc.spans) || e.RequestSpans[0].Role != firstRole) || !tc.valid && len(e.RequestSpans) != 0 {
 			t.Fatalf("%s: spans were not validated or copied", tc.name)
 		}
 	}

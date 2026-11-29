@@ -165,6 +165,47 @@ func TestModelMonitorScopedGapPreservesOtherBaselines(t *testing.T) {
 	}
 }
 
+func TestModelMonitorSparseSpansPreserveAllTextBeyondGap(t *testing.T) {
+	_, base, key := clientSocketFixture(t, nil)
+	c := dialClientSocket(t, base, key, "")
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
+	_ = readClientSocket(t, c)
+
+	const leading = "user:\n已知"
+	const unknown = "custom:\n未知😀"
+	const toolHeader = "Tool result:\n"
+	const toolText = `{"result":"样本"}`
+	const tail = unknown + "\n\n" + toolHeader + toolText
+	const text = leading + "\n\n" + tail
+	top := modelmonitor.RequestSpan{Role: "user", Start: len("user:\n"), End: len(leading), Complete: true}
+	tool := modelmonitor.RequestSpan{Role: "tool_result", Start: len(text) - len(toolText), End: len(text), Complete: true}
+	rebased := tool
+	rebased.Start -= len(leading) + 2
+	rebased.End -= len(leading) + 2
+	invalid := tool
+	invalid.End--
+	for _, tc := range []struct {
+		conversation     string
+		spans, wantSpans []modelmonitor.RequestSpan
+		want             string
+	}{
+		{"sparse", []modelmonitor.RequestSpan{top, tool}, []modelmonitor.RequestSpan{top, tool}, text},
+		{"sparse", []modelmonitor.RequestSpan{top, tool}, []modelmonitor.RequestSpan{rebased}, tail},
+		{"sparse", []modelmonitor.RequestSpan{top, invalid}, nil, text},
+		{"sparse", []modelmonitor.RequestSpan{top, tool}, []modelmonitor.RequestSpan{top, tool}, text},
+		{"leading-gap", []modelmonitor.RequestSpan{tool}, []modelmonitor.RequestSpan{tool}, text},
+		{"leading-gap", []modelmonitor.RequestSpan{tool}, []modelmonitor.RequestSpan{tool}, text},
+	} {
+		e := monitorMessageEvent(tc.conversation)
+		e.Payload, e.RequestSpans = monitorTextBody(text), tc.spans
+		modelmonitor.Publish(e)
+		got := assertMonitorBody(t, readClientSocket(t, c)["event"], monitorTextBody(tc.want))
+		if !reflect.DeepEqual(got.RequestSpans, tc.wantSpans) || got.Truncated || got.Incomplete {
+			t.Fatalf("%s: spans = %+v, want %+v", tc.conversation, got.RequestSpans, tc.wantSpans)
+		}
+	}
+}
+
 func TestModelMonitorStructuredRequestBodyBoundaries(t *testing.T) {
 	m := monitorSubscription{id: "sub", baselines: make(monitorRequestBaselines)}
 	a := modelmonitor.RequestMessage{Role: "user", Text: "existing-text"}

@@ -49,9 +49,10 @@ func (b monitorRequestBaselines) prepare(event *modelmonitor.Event) monitorReque
 		if !ok {
 			return update
 		}
-		blocks := make([]modelmonitor.RequestMessage, 0, len(event.RequestSpans))
-		for _, span := range event.RequestSpans {
-			if !span.Complete || span.Start < 0 || span.End < span.Start || span.End > len(text) {
+		leading := modelmonitor.LeadingOpenCodeRequestSpans(event.RequestSpans)
+		blocks := make([]modelmonitor.RequestMessage, 0, len(leading))
+		for _, span := range leading {
+			if span.Start < 0 || span.End < span.Start || span.End > len(text) {
 				break
 			}
 			blocks = append(blocks, modelmonitor.RequestMessage{Role: span.Role, Text: text[span.Start:span.End]})
