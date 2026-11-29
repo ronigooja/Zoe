@@ -256,7 +256,7 @@ final class ModelMonitorChannelTests: XCTestCase {
         buffer.append(ModelMonitorEntry(id: 3, kind: .event(ModelMonitorEvent(component: "worker", callID: "d", time: nil, kind: .response, payload: nil, truncated: false))))
         XCTAssertEqual(buffer.entries.map(\.id), [1, 2, 3])
         XCTAssertEqual(buffer.visibleEntries(component: "steward").map(\.id), [1, 2])
-        XCTAssertEqual(buffer.visibleEntries(component: nil).map(\.id), [2, 3])
+        XCTAssertEqual(buffer.visibleEntries(component: nil).map(\.id), [1, 2, 3])
         buffer.clear()
         XCTAssertTrue(buffer.entries.isEmpty)
     }
