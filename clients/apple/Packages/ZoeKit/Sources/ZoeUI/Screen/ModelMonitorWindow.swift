@@ -506,8 +506,6 @@ private struct ModelMonitorEventRow: View {
 
     private var card: some View {
         VStack(alignment: .leading, spacing: 4) {
-            // One metadata row: kind, component, time and short call ID. Metadata is selectable text, so standard Cmd+C copies it; it has no copy button.
-            // Fixed items keep their width; the call ID is the first to shrink on narrow cards.
             HStack(spacing: 6) {
                 Text(kindLabel).font(.caption.weight(.semibold))
                     .foregroundStyle(event.kind == .error ? Color.red : Color.secondary)
@@ -518,6 +516,17 @@ private struct ModelMonitorEventRow: View {
                     .background(Color.primary.opacity(0.08), in: Capsule())
                     .fixedSize(horizontal: true, vertical: false)
                     .textSelection(.enabled)
+                if let model = event.model {
+                    Text(model).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(model)
+                }
+                if let effort = event.reasoningEffort {
+                    Text(uiFormat("Effort: %@", effort)).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
                 if let time = event.time {
                     Text(time.formatted(date: .omitted, time: .standard)).font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)
@@ -531,21 +540,7 @@ private struct ModelMonitorEventRow: View {
                     .accessibilityLabel(uiFormat("Call ID %@", event.callID))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if event.model != nil || event.reasoningEffort != nil {
-                HStack(spacing: 6) {
-                    if let model = event.model {
-                        Text(model).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .textSelection(.enabled)
-                    }
-                    if let effort = event.reasoningEffort {
-                        Text(uiFormat("Effort: %@", effort)).font(.caption2).foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .textSelection(.enabled)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            notices
             payload
         }
         .padding(8)
@@ -567,18 +562,26 @@ private struct ModelMonitorEventRow: View {
         }
     }
 
+    @ViewBuilder private var notices: some View {
+        let source = workerSourceLabel
+        if event.truncated || event.incomplete || source != nil {
+            HStack(spacing: 8) {
+                if event.truncated {
+                    Label(uiText("Truncated by Zoe"), systemImage: "scissors")
+                        .foregroundStyle(.orange)
+                }
+                if let source {
+                    Text(source).foregroundStyle(.secondary)
+                } else if event.incomplete {
+                    Label(uiText("Incomplete at source"), systemImage: "questionmark.circle")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.caption)
+        }
+    }
+
     @ViewBuilder private var payload: some View {
-        if event.truncated {
-            Label(uiText("Truncated by Zoe"), systemImage: "scissors")
-                .font(.caption).foregroundStyle(.orange)
-        }
-        if let workerSourceLabel {
-            Text(workerSourceLabel)
-                .font(.caption).foregroundStyle(.secondary)
-        } else if event.incomplete {
-            Label(uiText("Incomplete at source"), systemImage: "questionmark.circle")
-                .font(.caption).foregroundStyle(.orange)
-        }
         // Display shows readable text; Copy still copies the complete formatted JSON.
         if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
