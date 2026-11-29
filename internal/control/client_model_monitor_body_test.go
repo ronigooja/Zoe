@@ -32,7 +32,7 @@ func TestMonitorToolDefinitionsDelta(t *testing.T) {
 		{"empty again", `[]`, "", "", false, false},
 		{"after gap", first, first, "", true, false},
 		{"fresh", first, first, "", false, true},
-		{"unobserved", "", "", false, false},
+		{"unobserved", "", "", "", false, false},
 		{"after unobserved", first, first, "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
