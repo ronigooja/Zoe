@@ -91,6 +91,7 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     public let title: String
     public var body: String { content.rendered }
     public let children: [ModelMonitorRequestSection]
+    public let textRange: Range<Int>?
     public var byteCount: Int { content.byteCount }
     public var toolDefinitionCount: Int? {
         guard kind == .field(key: "tools"), case let .field(value, _) = content else { return nil }
@@ -105,12 +106,13 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     }
     private let content: Content
 
-    fileprivate init(id: Int, kind: Kind, title: String, content: Content, children: [ModelMonitorRequestSection]) {
+    fileprivate init(id: Int, kind: Kind, title: String, content: Content, children: [ModelMonitorRequestSection], textRange: Range<Int>?) {
         self.id = id
         self.kind = kind
         self.title = title
         self.content = content
         self.children = children
+        self.textRange = textRange
     }
 
     fileprivate enum Content: Equatable, Sendable {
@@ -142,10 +144,11 @@ private struct ModelMonitorRequestDraft {
     let title: String
     let content: ModelMonitorRequestSection.Content
     var children: [ModelMonitorRequestDraft] = []
+    var textRange: Range<Int>? = nil
 
     func section(id: Int) -> ModelMonitorRequestSection {
         ModelMonitorRequestSection(id: id, kind: kind, title: title, content: content,
-                                   children: children.enumerated().map { $0.element.section(id: $0.offset) })
+                                   children: children.enumerated().map { $0.element.section(id: $0.offset) }, textRange: textRange)
     }
 }
 
@@ -218,7 +221,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         if let text = payloadText, !text.isEmpty {
             drafts += textDrafts(text, embeddedJSON: embeddedJSON)
         }
-        let fields = object.filter { key, _ in !Self.requestMetadataKeys.contains(key) && !(key == "text" && payloadText != nil) }
+        let fields = object.filter { key, _ in key != "attachments" && !Self.requestMetadataKeys.contains(key) && !(key == "text" && payloadText != nil) }
         for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
             drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
                                                    content: .field(value, embeddedJSON: embeddedJSON && !literal)))
@@ -265,7 +268,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     }
 
     private func textDrafts(_ text: String, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
-        guard let spans = requestSpans else { return [ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(text))] }
+        guard let spans = requestSpans else { return [ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(text), textRange: 0..<text.utf8.count)] }
         let bytes = Array(text.utf8)
         let sources = contextSources.sorted { $0.start < $1.start }
         var sourceIndex = 0
@@ -277,7 +280,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
             if cursor < headerStart {
                 let gap = String(decoding: bytes[cursor..<headerStart], as: UTF8.self)
                 if cursor == 0 || gap != "\n\n" {
-                    drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(gap)))
+                    drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(gap), textRange: cursor..<headerStart))
                 }
             }
             let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
@@ -288,19 +291,19 @@ public struct ModelMonitorEvent: Equatable, Sendable {
                 drafts += Self.systemDrafts(span.start..<span.end, bytes: bytes, sources: sources[first..<sourceIndex])
             } else {
                 drafts.append(ModelMonitorRequestDraft(kind: .message(role: span.role, complete: span.complete), title: label,
-                                                        content: .message(content, role: span.role, complete: span.complete, embeddedJSON: embeddedJSON)))
+                                                        content: .message(content, role: span.role, complete: span.complete, embeddedJSON: embeddedJSON), textRange: span.start..<span.end))
             }
             cursor = span.end
         }
         if cursor < bytes.count {
-            drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(String(decoding: bytes[cursor...], as: UTF8.self))))
+            drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(String(decoding: bytes[cursor...], as: UTF8.self)), textRange: cursor..<bytes.count))
         }
         return drafts
     }
 
     private static func systemDrafts(_ range: Range<Int>, bytes: [UInt8], sources: ArraySlice<ModelMonitorContextSource>) -> [ModelMonitorRequestDraft] {
-        func section(_ key: String, _ text: String, children: [ModelMonitorRequestDraft] = []) -> ModelMonitorRequestDraft {
-            ModelMonitorRequestDraft(kind: .field(key: key), title: key, content: .literal(text), children: children)
+        func section(_ key: String, _ text: String, range: Range<Int>, children: [ModelMonitorRequestDraft] = []) -> ModelMonitorRequestDraft {
+            ModelMonitorRequestDraft(kind: .field(key: key), title: key, content: .literal(text), children: children, textRange: range)
         }
         var cursor = range.lowerBound
         var drafts: [ModelMonitorRequestDraft] = []
@@ -309,16 +312,16 @@ public struct ModelMonitorEvent: Equatable, Sendable {
                   validContextCategory(source.source),
                   let preceding = String(bytes: bytes[cursor..<source.start], encoding: .utf8),
                   let text = String(bytes: bytes[source.start..<source.end], encoding: .utf8) else {
-                return [section("outbound system", String(decoding: bytes[range], as: UTF8.self))]
+                return [section("outbound system", String(decoding: bytes[range], as: UTF8.self), range: range)]
             }
-            if !preceding.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", preceding)) }
+            if !preceding.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", preceding, range: cursor..<source.start)) }
             let children = source.source == "instructions" ? instructionDrafts(source.items, range: source.start..<source.end, bytes: bytes) : []
-            drafts.append(section(source.source, text, children: children))
+            drafts.append(section(source.source, text, range: source.start..<source.end, children: children))
             cursor = source.end
         }
         if cursor < range.upperBound {
             let tail = String(decoding: bytes[cursor..<range.upperBound], as: UTF8.self)
-            if drafts.isEmpty || !tail.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", tail)) }
+            if drafts.isEmpty || !tail.trimmingCharacters(in: .newlines).isEmpty { drafts.append(section("outbound system", tail, range: cursor..<range.upperBound)) }
         }
         return drafts
     }
@@ -337,7 +340,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
             guard item.start == cursor, item.end > item.start, item.end <= range.upperBound,
                   !item.key.isEmpty, !item.key.contains(where: \.isNewline),
                   let text = String(bytes: bytes[item.start..<item.end], encoding: .utf8) else { return [] }
-            drafts.append(ModelMonitorRequestDraft(kind: .field(key: item.key), title: item.key, content: .literal(text)))
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: item.key), title: item.key, content: .literal(text), textRange: item.start..<item.end))
             cursor = item.end
             if cursor < range.upperBound {
                 guard range.upperBound - cursor >= 2, bytes[cursor] == 10, bytes[cursor + 1] == 10 else { return [] }
@@ -362,7 +365,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         guard requestContext, case let .object(object)? = payload else { return payload }
         let hasStructure = Self.requestStructureKeys.contains { object[$0] != nil }
         let rest = object.filter { key, value in
-            !Self.requestMetadataKeys.contains(key) && !(key == "text" && value == .string("") && hasStructure)
+            key != "attachments" && !Self.requestMetadataKeys.contains(key) && !(key == "text" && value == .string("") && hasStructure)
         }
         return rest.isEmpty ? nil : .object(rest)
     }

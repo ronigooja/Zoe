@@ -102,6 +102,10 @@
 "Tools" = "Tools";
 "Tool changes" = "Tool changes";
 "Options" = "Options";
+"Play" = "Play";
+"Save" = "Save";
+"Unable to play audio" = "Unable to play audio";
+"Unable to save attachment" = "Unable to save attachment";
 "1 item" = "1 item";
 "%d items" = "%d items";
 "1 tool" = "1 tool";

@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import AVFoundation
 import Combine
 import SwiftUI
 import ZoeKit
@@ -584,9 +585,24 @@ private struct ModelMonitorEventRow: View {
     @ViewBuilder private var payload: some View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
         if let sections = event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) {
-            InitialContextGroups(sections: sections, copied: copied) {
+            InitialContextGroups(sections: sections, event: event, copied: copied) {
                 if let full = event.formattedPayload { copyPayload(full) }
             }
+        } else if let full = event.formattedPayload, !event.attachments.isEmpty, let text = event.payloadText {
+            let supplement = event.attachmentSupplement
+            let preview = ModelMonitorPreview(text + (supplement.isEmpty ? "" : "\n\n" + supplement))
+            if expanded || !preview.isCut {
+                AttachmentPartsView(parts: event.readableAttachmentParts)
+                if !supplement.isEmpty { Text(supplement).font(.caption.monospaced()).textSelection(.enabled) }
+            } else {
+                Text(preview.text).font(.caption.monospaced()).textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                if preview.isCut {
+                    Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", (text + supplement).count)) { expanded.toggle() }
+                }
+                Button(copied ? uiText("Copied") : uiText("Copy")) { copyPayload(full) }
+            }.buttonStyle(.link).font(.caption)
         } else if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
@@ -640,6 +656,7 @@ private struct InitialContextGroups: View {
     }
 
     let sections: [ModelMonitorRequestSection]
+    let event: ModelMonitorEvent
     let copied: Bool
     let copy: () -> Void
     @State private var opened: Set<SectionKey> = []
@@ -653,7 +670,7 @@ private struct InitialContextGroups: View {
                     if case .message = section.kind {
                         InlineRequestMessage(section: section, title: title(section, nested: false))
                     } else if case .unindexed = section.kind {
-                        bodyText(section.body)
+                        attachmentBody(section)
                     } else {
                         group(section, path: [section.id], depth: 0)
                     }
@@ -689,7 +706,7 @@ private struct InitialContextGroups: View {
             disclosure(key, title: title(section, nested: depth > 0), detail: sizeLabel(section), indent: CGFloat(depth * 16))
             if opened.contains(key) {
                 if section.children.isEmpty {
-                    bodyText(section.body).padding(.leading, CGFloat((depth + 1) * 16))
+                    attachmentBody(section).padding(.leading, CGFloat((depth + 1) * 16))
                 } else {
                     ForEach(section.children) { child in
                         group(child, path: path + [child.id], depth: depth + 1)
@@ -722,6 +739,10 @@ private struct InitialContextGroups: View {
         Text(text)
             .font(.caption.monospaced()).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func attachmentBody(_ section: ModelMonitorRequestSection) -> some View {
+        AttachmentPartsView(parts: event.partsForSection(section))
     }
 
     private func sizeLabel(_ section: ModelMonitorRequestSection) -> String {
@@ -798,6 +819,69 @@ private struct InlineRequestMessage: View {
                 .font(.caption)
             }
         }
+    }
+}
+
+private extension ModelMonitorEvent {
+    func partsForSection(_ section: ModelMonitorRequestSection) -> [ModelMonitorAttachmentPart] {
+        guard let range = section.textRange, attachments.contains(where: { $0.start >= range.lowerBound && $0.end <= range.upperBound }) else { return [.text(section.body)] }
+        return attachmentParts(in: range)
+    }
+}
+
+private struct AttachmentPartsView: View {
+    let parts: [ModelMonitorAttachmentPart]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                switch part {
+                case let .text(text):
+                    Text(text).font(.caption.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case let .attachment(attachment):
+                    AttachmentView(attachment: attachment)
+                }
+            }
+        }
+    }
+}
+
+private struct AttachmentView: View {
+    let attachment: ModelMonitorAttachment
+    @State private var player: AVAudioPlayer?
+    @State private var actionError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(attachment.filename ?? "\(attachment.kind.capitalized) attachment").font(.caption.weight(.semibold)).textSelection(.enabled)
+            if attachment.kind == "image", let data = attachment.data, let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 240)
+            }
+            if attachment.kind == "audio", let data = attachment.data {
+                Button(uiText("Play")) {
+                    do {
+                        let audio = try AVAudioPlayer(data: data)
+                        guard audio.play() else { actionError = uiText("Unable to play audio"); return }
+                        player = audio
+                        actionError = nil
+                    } catch { actionError = uiText("Unable to play audio") }
+                }
+            }
+            if let data = attachment.data {
+                Button(uiText("Save")) {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = URL(fileURLWithPath: attachment.filename ?? "attachment").lastPathComponent
+                    if panel.runModal() == .OK, let url = panel.url {
+                        do { try data.write(to: url); actionError = nil }
+                        catch { actionError = uiText("Unable to save attachment") }
+                    }
+                }
+            } else if let reference = attachment.reference {
+                Text(reference).font(.caption.monospaced()).textSelection(.enabled)
+            }
+            if let actionError { Text(actionError).font(.caption).foregroundStyle(.red) }
+        }
+        .onDisappear { player?.stop() }
     }
 }
 

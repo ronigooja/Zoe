@@ -3,6 +3,20 @@ import XCTest
 @testable import ZoeKit
 
 final class ModelMonitorLocalSnapshotTests: XCTestCase {
+    func testLocalSnapshotRetainsAttachmentPayload() throws {
+        var feed = ModelMonitorFeed()
+        let payload: JSONValue = .object(["text": .string("[Image attachment]"), "attachments": .array([.object([
+            "kind": .string("image"), "start": .integer(0), "end": .integer(18), "data": .string("aGk=")
+        ])])])
+        feed.append(ModelMonitorEntry(id: 1, kind: .event(ModelMonitorEvent(component: "opencode_context", callID: "fixture", time: nil, kind: .request, payload: payload, truncated: false))))
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot()) as? [String: Any])
+        let entry = try XCTUnwrap((result["entries"] as? [[String: Any]])?.first)
+        let snapshot = try XCTUnwrap(entry["payload"] as? [String: Any])
+        let attachments = try XCTUnwrap(snapshot["attachments"] as? [[String: Any]])
+        XCTAssertEqual(attachments.first?["data"] as? String, "aGk=")
+        XCTAssertEqual(snapshot["text"] as? String, "[Image attachment]")
+    }
+
     func testLocalSnapshotIncludesOriginalPayloadAcrossTabsInArrivalOrder() throws {
         var feed = ModelMonitorFeed()
         let raw = "user:\n{\"nested\":[1,2]}\n" + String(repeating: "x", count: 750)
