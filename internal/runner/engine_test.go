@@ -267,6 +267,49 @@ func TestRuntimeProcessUsesHostSessionInterruptionProof(t *testing.T) {
 	if bound.RuntimeSessionID != "session" || bound.RuntimeContainerID != "" || len(bound.ExternalEffects) != 1 || bound.ExternalEffects[0].Kind != "runtime_create" || bound.ExternalEffects[0].Status != "created" {
 		t.Fatalf("dispatch_bound=%+v", bound)
 	}
+	if string(bound.Result) != `{"fresh_model_conversation":true}` {
+		t.Fatalf("fresh binding hint=%s", bound.Result)
+	}
+}
+
+func TestReseededWorkerBindingDoesNotClaimFreshConversation(t *testing.T) {
+	for _, mode := range []string{"reconcile", "existing-journal", "imported-context"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			claim := testClaim()
+			j := openTestJournal(t)
+			if mode == "existing-journal" {
+				if _, err := j.SaveClaim(ctx, claim, RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: "1"}, "claimed"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "imported-context" {
+				claim.PriorContexts = []contracts.TaskPriorContext{{TaskID: "previous"}}
+			}
+			f := &runtimeFake{done: true}
+			f.result.Info.Role = "assistant"
+			f.result.Info.Time.Completed = 1
+			f.result.Info.Finish = "stop"
+			c := &controlFake{}
+			e := &Engine{Control: c, Runtime: f, Journal: j, Routes: map[string]Route{"profile": {ProfileID: "profile", Harness: "opencode", IsolationPolicy: OpenCodeWorkspaceWritePolicy, Model: "model"}}, PollInterval: time.Millisecond}
+			process := e.Process
+			if mode == "reconcile" {
+				process = e.Reconcile
+			}
+			if err := process(ctx, claim); err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range c.observations {
+				if o.Kind == "dispatch_bound" {
+					if o.Result != nil {
+						t.Fatalf("reseeded binding hint=%s", o.Result)
+					}
+					return
+				}
+			}
+			t.Fatal("fixture did not establish a binding")
+		})
+	}
 }
 
 func TestObservationEmittersReplayStoredBodyAfterRestart(t *testing.T) {

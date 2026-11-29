@@ -117,11 +117,12 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 	}
 	ctx, stopObservation := context.WithCancel(ctx)
 	defer stopObservation()
-	ctx = startModelObservation(ctx, e, claim)
 	entry, ok, err := e.Journal.Entry(ctx, claim.RunID)
 	if err != nil {
 		return err
 	}
+	fresh := !recovered && !ok && freshWorkerPrompt(claim)
+	ctx = startModelObservation(ctx, e, claim, fresh)
 	if ok {
 		// Repair the control-plane binding before any recovery handler can emit
 		// an observation. This is required for prompt_sent and waiting phases,
@@ -243,10 +244,14 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 	if err = e.Journal.SetSession(ctx, claim.RunID, claim.AttemptID, claim.Fence, binding.SessionID, "bound"); err != nil {
 		return err
 	}
-	if err = e.emit(ctx, claim, "dispatch_bound", "runtime", "runtime binding established", nil, []contracts.ExternalEffect{{ID: claim.RunID, Kind: "runtime_create", Status: "created", Reference: binding.SessionID}}); err != nil {
+	var bindingHint any
+	if fresh {
+		bindingHint = json.RawMessage(`{"fresh_model_conversation":true}`)
+	}
+	if err = e.emit(ctx, claim, "dispatch_bound", "runtime", "runtime binding established", bindingHint, []contracts.ExternalEffect{{ID: claim.RunID, Kind: "runtime_create", Status: "created", Reference: binding.SessionID}}); err != nil {
 		return err
 	}
-	return e.sendPrompt(ctx, claim, spec, binding, !recovered && !ok && freshWorkerPrompt(claim))
+	return e.sendPrompt(ctx, claim, spec, binding, fresh)
 }
 
 func freshWorkerPrompt(claim contracts.JobClaim) bool {
@@ -255,10 +260,18 @@ func freshWorkerPrompt(claim contracts.JobClaim) bool {
 }
 
 func (e *Engine) sendPrompt(ctx context.Context, claim contracts.JobClaim, spec RuntimeSpec, binding RuntimeBinding, fresh bool) error {
+	var admission *observationLease
+	if fresh {
+		admission = syncInitialObservation(ctx)
+	}
 	if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "prompt_attempted"); err != nil {
 		return err
 	}
-	observeModelEvent(ctx, binding.SessionID, "request", "initial", spec.Prompt, fresh)
+	if fresh {
+		observeFreshInitialPrompt(ctx, admission, binding.SessionID, spec.Prompt)
+	} else {
+		observeModel(ctx, binding.SessionID, "request", "initial", spec.Prompt)
+	}
 	if err := e.Runtime.Prompt(ctx, binding, spec.Prompt); err != nil {
 		// The session exists, but a failed request does not prove whether the
 		// prompt reached it. Fence the run rather than risking a duplicate.
