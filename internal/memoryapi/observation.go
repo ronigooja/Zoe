@@ -56,15 +56,15 @@ func (c *Client) DrainObservations(ctx context.Context, lease string) ([]Observa
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, &Error{"http_status"}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024+1))
-	if err != nil || len(data) > 1024*1024 {
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
 		return nil, false, &Error{"response_read"}
 	}
 	var result struct {
 		Events   []Observation `json:"events"`
 		Overflow bool          `json:"overflow"`
 	}
-	if json.Unmarshal(data, &result) != nil || len(result.Events) > 64 {
+	if json.Unmarshal(data, &result) != nil {
 		return nil, false, &Error{"response_invalid"}
 	}
 	return result.Events, result.Overflow, nil

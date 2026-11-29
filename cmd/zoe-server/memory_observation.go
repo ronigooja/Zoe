@@ -67,7 +67,7 @@ func runMemoryObservation(stop <-chan struct{}, client *memoryapi.Client) {
 			continue
 		}
 		for _, e := range events {
-			if (e.Component != "memory_write" && e.Component != "memory_ingestion") || (e.Type != "request" && e.Type != "response") || len(e.Payload) > 16384 {
+			if (e.Component != "memory_write" && e.Component != "memory_ingestion") || (e.Type != "request" && e.Type != "response") {
 				continue
 			}
 			modelmonitor.PublishFor(generation, modelmonitor.Event{

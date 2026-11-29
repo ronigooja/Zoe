@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextvars
 import datetime
-import json
 import os
 import re
 import threading
@@ -16,12 +15,9 @@ _lease = ""
 _epoch = 0
 _expiry = 0.0
 _events = []
-_overflow = False
 _api_token = ""
 _timer = None
 LEASE_SECONDS = 10
-MAX_EVENTS = 64
-MAX_PAYLOAD_BYTES = 8192
 
 
 def set_component(component):
@@ -38,24 +34,22 @@ def set_api_token(token):
 
 
 def _expire(expected):
-    global _lease, _expiry, _timer, _overflow
+    global _lease, _expiry, _timer
     with _lock:
         if _lease == expected and time.monotonic() >= _expiry:
             _events.clear()
-            _overflow = False
             _lease, _expiry, _timer = "", 0.0, None
 
 
 def drain(lease):
-    """Renew this generation and atomically drain its bounded queue."""
-    global _lease, _expiry, _timer, _epoch, _overflow
+    """Renew this generation and atomically drain its queue."""
+    global _lease, _expiry, _timer, _epoch
     if not isinstance(lease, str) or not re.fullmatch(r"[a-f0-9]{32}", lease):
         raise ValueError("invalid lease")
     with _lock:
         now = time.monotonic()
         if _lease != lease or now >= _expiry:
             _events.clear()
-            _overflow = False
             _epoch += 1
         _lease, _expiry = lease, now + LEASE_SECONDS
         if _timer is not None:
@@ -64,10 +58,8 @@ def drain(lease):
         _timer.daemon = True
         _timer.start()
         result = list(_events)
-        overflow = _overflow
         _events.clear()
-        _overflow = False
-        return result, overflow
+        return result, False
 
 
 def _redact(text):
@@ -93,9 +85,6 @@ def begin(messages, model):
         if not isinstance(messages, list):
             _publish(call, "request", {"omitted": "unsupported_input"}, incomplete=True)
             return call
-        if len(messages) > 32:
-            _publish(call, "request", {"omitted": "input_limit"}, True)
-            return call
         safe_messages = [{"role": m.get("role"), "content": m.get("content")}
                          for m in messages if isinstance(m, dict) and m.get("role") in ("system", "user", "assistant")
                          and isinstance(m.get("content"), str)]
@@ -104,9 +93,6 @@ def begin(messages, model):
         # Only an initial turn (optional instructions, then one user message) is known fresh.
         roles = [m["role"] for m in safe_messages]
         fresh = not incomplete and roles[-1:] == ["user"] and all(role == "system" for role in roles[:-1])
-        if sum(len(m["content"]) for m in safe_messages) > MAX_PAYLOAD_BYTES:
-            _publish(call, "request", {"omitted": "input_limit"}, True, incomplete=incomplete, fresh=fresh)
-            return call
         _publish(call, "request", {"model": model if isinstance(model, str) else "", "messages": safe_messages},
                  incomplete=incomplete, fresh=fresh)
         return call
@@ -116,14 +102,10 @@ def begin(messages, model):
 
 def finish(call, text):
     if call is not None and isinstance(text, str):
-        if len(text) > MAX_PAYLOAD_BYTES:
-            _publish(call, "response", {"omitted": "output_limit"}, True)
-        else:
-            _publish(call, "response", {"text": text})
+        _publish(call, "response", {"text": text})
 
 
-def _publish(call, kind, payload, truncated=False, *, incomplete=False, fresh=False):
-    global _overflow
+def _publish(call, kind, payload, *, incomplete=False, fresh=False):
     try:
         def clean(value):
             if isinstance(value, str):
@@ -133,21 +115,14 @@ def _publish(call, kind, payload, truncated=False, *, incomplete=False, fresh=Fa
             if isinstance(value, dict):
                 return {key: clean(item) for key, item in value.items()}
             return value
-        encoded = json.dumps(clean(payload), ensure_ascii=False, separators=(",", ":"))
-        if len(encoded.encode("utf-8")) > MAX_PAYLOAD_BYTES:
-            truncated = True
-            encoded = '{"omitted":"payload_limit"}'
         event = {"component": call[1], "call_id": call[2], "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                 "type": kind, "payload": json.loads(encoded), "truncated": truncated}
+                 "type": kind, "payload": clean(payload), "truncated": False}
         if incomplete:
             event["incomplete"] = True
         if fresh:
             event["conversation_start"] = True
         with _lock:
             if call[0] == (_lease, _epoch) and time.monotonic() < _expiry:
-                if len(_events) < MAX_EVENTS:
-                    _events.append(event)
-                else:
-                    _overflow = True
+                _events.append(event)
     except Exception:
         pass  # Observation is strictly best effort.

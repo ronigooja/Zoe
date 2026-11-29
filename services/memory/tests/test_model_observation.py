@@ -6,7 +6,7 @@ from services.memory import model_observation as obs
 
 
 class ObservationTest(unittest.TestCase):
-    def test_generation_redaction_and_bounds(self):
+    def test_generation_and_redaction(self):
         a, b = "a" * 32, "b" * 32
         obs.set_api_token("private-bearer-value")
         obs.drain(a)
@@ -27,14 +27,41 @@ class ObservationTest(unittest.TestCase):
             self.assertEqual(obs.drain(b), ([], False))
             obs.finish(old, "old response")
             self.assertEqual(obs.drain(b), ([], False))
-            obs.begin([{"role": "user", "content": "x" * 9000}], "model")
-            self.assertTrue(obs.drain(b)[0][0]["truncated"])
-            for _ in range(70):
-                obs.begin([], "model")
-            events, overflow = obs.drain(b)
-            self.assertEqual(len(events), obs.MAX_EVENTS)
-            self.assertTrue(overflow)
-            self.assertEqual(obs.drain(b), ([], False))
+        finally:
+            obs.reset_component(token)
+
+    def test_large_utf8_request_and_reply(self):
+        lease = "e" * 32
+        obs.drain(lease)
+        token = obs.set_component("memory_write")
+        try:
+            messages = [{"role": "system", "content": "指示" * 5000} for _ in range(33)]
+            messages.append({"role": "user", "content": "質問🙂" * 5000})
+            reply = "回答🙂" * 5000
+            call = obs.begin(messages, "model")
+            obs.finish(call, reply)
+            events, overflow = obs.drain(lease)
+            self.assertFalse(overflow)
+            self.assertEqual(events[0]["payload"]["messages"], messages)
+            self.assertEqual(events[1]["payload"]["text"], reply)
+            self.assertTrue(events[0]["conversation_start"])
+            self.assertEqual([event["truncated"] for event in events], [False, False])
+        finally:
+            obs.reset_component(token)
+
+    def test_more_than_64_events_remain_ordered(self):
+        lease = "f" * 32
+        obs.drain(lease)
+        token = obs.set_component("memory_write")
+        try:
+            for index in range(70):
+                obs.begin([{"role": "user", "content": str(index)}], "model")
+            events, overflow = obs.drain(lease)
+            self.assertFalse(overflow)
+            self.assertEqual([event["payload"]["messages"][0]["content"] for event in events],
+                             [str(index) for index in range(70)])
+            self.assertTrue(all(event["truncated"] is False for event in events))
+            self.assertEqual(obs.drain(lease), ([], False))
         finally:
             obs.reset_component(token)
 
