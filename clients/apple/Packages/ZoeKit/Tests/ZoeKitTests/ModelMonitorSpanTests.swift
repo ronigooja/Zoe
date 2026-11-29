@@ -77,7 +77,7 @@ final class ModelMonitorSpanTests: XCTestCase {
         let round2 = build([("user", "a", true), ("assistant", "b", true)])
         var buffer = ModelMonitorBuffer()
         buffer.append(ModelMonitorEntry(id: 1, kind: event(id: "x", text: round1.text, spans: round1.spans).kind))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap()))
         buffer.append(ModelMonitorEntry(id: 3, kind: event(id: "y", text: round2.text, spans: round2.spans).kind))
         XCTAssertEqual(buffer.entries.map(\.id), [1, 2, 3])
         guard case let .event(first) = buffer.entries[0].kind, case let .event(second) = buffer.entries[2].kind else { return XCTFail() }

@@ -10,7 +10,7 @@ final class ModelMonitorLocalSnapshotTests: XCTestCase {
             feed.append(ModelMonitorEntry(id: id, kind: .event(ModelMonitorEvent(
                 component: component, callID: "fixture-\(id)", time: nil, kind: .request,
                 payload: .object(["text": .string(raw)]), truncated: id == 3))))
-            if id == 1 { feed.append(ModelMonitorEntry(id: 2, kind: .gap)) }
+            if id == 1 { feed.append(ModelMonitorEntry(id: 2, kind: .gap())) }
         }
         let result = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot()) as? [String: Any])
         let entries = try XCTUnwrap(result["entries"] as? [[String: Any]])
@@ -28,5 +28,34 @@ final class ModelMonitorLocalSnapshotTests: XCTestCase {
         XCTAssertEqual((cleared["entries"] as? [Any])?.count, 0)
         XCTAssertEqual(cleared["dropped_shared"] as? Int, 0)
         XCTAssertEqual(cleared["dropped_opencode"] as? Int, 0)
+    }
+
+    func testLocalSnapshotKeepsGapScopeAndReasonAndMergesOnlyIdenticalNeighbours() throws {
+        var feed = ModelMonitorFeed()
+        feed.append(ModelMonitorEntry(id: 1, kind: .gap(component: "worker", reason: "queue_overflow")))
+        feed.append(ModelMonitorEntry(id: 2, kind: .gap(component: "worker", reason: "queue_overflow")))
+        feed.append(ModelMonitorEntry(id: 3, kind: .gap(component: "worker", reason: nil)))
+        feed.append(ModelMonitorEntry(id: 4, kind: .gap()))
+        feed.append(ModelMonitorEntry(id: 5, kind: .gap(component: "opencode_context", reason: "queue_overflow")))
+
+        func records(_ data: Data) throws -> [[String: Any]] {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try XCTUnwrap(object["entries"] as? [[String: Any]])
+        }
+
+        let all = try records(feed.localSnapshot())
+        XCTAssertEqual(all.compactMap { $0["id"] as? Int }, [1, 3, 4, 5])
+        XCTAssertEqual(all[0]["component"] as? String, "worker")
+        XCTAssertEqual(all[0]["reason"] as? String, "queue_overflow")
+        XCTAssertEqual(all[1]["component"] as? String, "worker")
+        XCTAssertNil(all[1]["reason"])
+        XCTAssertNil(all[2]["component"])
+        XCTAssertNil(all[2]["reason"])
+
+        let worker = try records(feed.localSnapshot(component: "worker"))
+        XCTAssertEqual(worker.compactMap { $0["id"] as? Int }, [1, 3, 4])
+
+        let opencode = try records(feed.localSnapshot(component: "opencode_context"))
+        XCTAssertEqual(opencode.compactMap { $0["id"] as? Int }, [4, 5])
     }
 }

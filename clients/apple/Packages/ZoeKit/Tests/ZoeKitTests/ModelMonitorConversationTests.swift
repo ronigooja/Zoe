@@ -25,7 +25,7 @@ final class ModelMonitorConversationTests: XCTestCase {
     func testRetainedBodiesAreNotAlteredByConversationOrderOrGaps() {
         var buffer = ModelMonitorBuffer()
         buffer.append(request(1, start: true))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap()))
         buffer.append(request(3))
         buffer.append(request(4, truncated: true))
         let payloads: [JSONValue] = buffer.entries.compactMap { entry -> JSONValue? in

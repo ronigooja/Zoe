@@ -153,21 +153,25 @@ public enum ModelMonitorTab: Hashable, Sendable {
     private func countUnseen(_ entry: ModelMonitorEntry) {
         let tabs: [ModelMonitorTab]
         switch entry.kind {
-        case .gap:
-            tabs = Self.knownTabs
+        case let .gap(component, _):
+            tabs = component.map(Self.tabs(for:)) ?? Self.knownTabs
         case let .event(event):
-            var known: [ModelMonitorTab] = []
-            if !ModelMonitorChannel.overviewExcludedComponents.contains(event.component) {
-                known.append(ModelMonitorTab.overview)
-            }
-            if ModelMonitorChannel.components.contains(event.component) {
-                known.append(ModelMonitorTab.component(event.component))
-            }
-            tabs = known
+            tabs = Self.tabs(for: event.component)
         }
         for tab in tabs where !(tab == selectedTab && isAtBottom) {
             unseenCounts[tab, default: 0] += 1
         }
+    }
+
+    private static func tabs(for component: String) -> [ModelMonitorTab] {
+        var known: [ModelMonitorTab] = []
+        if !ModelMonitorChannel.overviewExcludedComponents.contains(component) {
+            known.append(.overview)
+        }
+        if ModelMonitorChannel.components.contains(component) {
+            known.append(.component(component))
+        }
+        return known
     }
 
     private var selectedComponent: String? {

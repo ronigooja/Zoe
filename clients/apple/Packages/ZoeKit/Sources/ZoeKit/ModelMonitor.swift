@@ -132,7 +132,7 @@ public struct ModelMonitorEntry: Identifiable, Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case event(ModelMonitorEvent)
         /// Events may be missing before this point: source loss, writer contention, or reconnect.
-        case gap
+        case gap(component: String? = nil, reason: String? = nil)
     }
     public let id: Int
     public let kind: Kind
@@ -146,7 +146,7 @@ public enum ModelMonitorUpdate: Equatable, Sendable {
     case reset
 }
 
-/// Component-filterable view buffer. Gaps are kept regardless of the filter.
+/// Component-filterable view buffer. Unscoped gaps are kept regardless of the filter.
 public struct ModelMonitorBuffer: Equatable, Sendable {
     public private(set) var entries: [ModelMonitorEntry] = []
 
@@ -164,10 +164,13 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         entries.filter { Self.includes($0, component: component) }
     }
 
-    /// `nil` selects Overview, which omits `ModelMonitorChannel.overviewExcludedComponents`. Gaps are kept in every view.
+    /// `nil` selects Overview, which omits `ModelMonitorChannel.overviewExcludedComponents`. Unscoped gaps are kept in every view.
     public static func includes(_ entry: ModelMonitorEntry, component: String?) -> Bool {
         switch entry.kind {
-        case .gap: return true
+        case let .gap(scope, _):
+            guard let scope else { return true }
+            if let component { return scope == component }
+            return !ModelMonitorChannel.overviewExcludedComponents.contains(scope)
         case let .event(event):
             if let component { return event.component == component }
             return !ModelMonitorChannel.overviewExcludedComponents.contains(event.component)
@@ -176,7 +179,7 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
 }
 
 /// Routes entries to separate bounded buffers. Isolated components (OpenCode context) cannot evict, count against, or relabel the shared
-/// Overview and component views. Gaps go to every buffer because a gap may hide events in any view.
+/// Overview and component views. Unscoped gaps go to every buffer; scoped gaps go to their component's buffer.
 public struct ModelMonitorFeed: Equatable, Sendable {
     private var shared = ModelMonitorBuffer()
     private var isolated = ModelMonitorBuffer()
@@ -185,9 +188,17 @@ public struct ModelMonitorFeed: Equatable, Sendable {
 
     public mutating func append(_ entry: ModelMonitorEntry) {
         switch entry.kind {
-        case .gap:
-            shared.append(entry)
-            isolated.append(entry)
+        case let .gap(component, _):
+            if let component {
+                if ModelMonitorChannel.overviewExcludedComponents.contains(component) {
+                    isolated.append(entry)
+                } else {
+                    shared.append(entry)
+                }
+            } else {
+                shared.append(entry)
+                isolated.append(entry)
+            }
         case let .event(event):
             if ModelMonitorChannel.overviewExcludedComponents.contains(event.component) {
                 isolated.append(entry)
@@ -207,10 +218,16 @@ public struct ModelMonitorFeed: Equatable, Sendable {
         encoder.dateEncodingStrategy = .iso8601
         let entries = component.map { visibleEntries(component: $0) } ?? (shared.entries + isolated.entries).sorted { $0.id < $1.id }
         var last: Int?
-        let records = entries.compactMap { entry -> ModelMonitorLocalRecord? in
-            guard entry.id != last else { return nil }
+        var records: [ModelMonitorLocalRecord] = []
+        for entry in entries {
+            guard entry.id != last else { continue }
             last = entry.id
-            return ModelMonitorLocalRecord(entry)
+            let record = ModelMonitorLocalRecord(entry)
+            if let previous = records.last, previous.type == "gap", record.type == "gap",
+               previous.component == record.component, previous.reason == record.reason {
+                continue
+            }
+            records.append(record)
         }
         return try encoder.encode(ModelMonitorLocalSnapshot(entries: records, droppedShared: 0, droppedOpenCode: 0))
     }
@@ -256,9 +273,10 @@ private struct ModelMonitorLocalRecord: Encodable {
     let incomplete: Bool?
     let conversationID: String?
     let conversationStart: Bool?
+    let reason: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, type, component, time, payload, truncated, incomplete
+        case id, type, component, time, payload, truncated, incomplete, reason
         case callID = "call_id"
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
@@ -267,9 +285,9 @@ private struct ModelMonitorLocalRecord: Encodable {
     init(_ entry: ModelMonitorEntry) {
         id = entry.id
         switch entry.kind {
-        case .gap:
+        case let .gap(gapComponent, gapReason):
             type = "gap"
-            component = nil
+            component = gapComponent
             callID = nil
             time = nil
             payload = nil
@@ -277,6 +295,7 @@ private struct ModelMonitorLocalRecord: Encodable {
             incomplete = nil
             conversationID = nil
             conversationStart = nil
+            reason = gapReason
         case let .event(event):
             type = event.kind.rawValue
             component = event.component
@@ -287,6 +306,7 @@ private struct ModelMonitorLocalRecord: Encodable {
             incomplete = event.incomplete
             conversationID = event.conversationID
             conversationStart = event.conversationStart
+            reason = nil
         }
     }
 }
@@ -744,7 +764,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
         clearSubscription()
         guard wanted else { return }
         diagnose(.disconnected, subscriptionID: previousID)
-        if previousID != nil { emit(.gap) }
+        if previousID != nil { emit(.gap(reason: "disconnected")) }
         if status != .ended { setStatus(.reconnecting) }
     }
 
@@ -771,7 +791,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
 
     private func receiveChunk(_ frame: WireFrame, id: String) async {
         guard let final = frame.final, let encoded = frame.data, let bytes = Data(base64Encoded: encoded), !bytes.isEmpty else {
-            discardChunks(id: id)
+            discardChunks(id: id, malformed: true)
             return
         }
         var buffer = reassembly ?? Data()
@@ -783,18 +803,17 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
         reassembly = nil
         guard let whole = try? JSONDecoder().decode(WireFrame.self, from: buffer), whole.channel == Self.channel,
               whole.type == "event", whole.subscriptionID == id, whole.sequence != nil, whole.event != nil else {
-            discardChunks(id: id)
+            discardChunks(id: id, malformed: true)
             return
         }
         await process(whole, id: id)
     }
 
-    private func discardChunks(id: String, marker: Bool = true) {
+    private func discardChunks(id: String, malformed: Bool = false, marker: Bool = true) {
         reassembly = nil
-        if marker {
-            diagnose(.invalidEventChunks, subscriptionID: id)
-            emit(.gap)
-        }
+        guard marker else { return }
+        if malformed { diagnose(.invalidEventChunks, subscriptionID: id) }
+        emit(.gap(reason: malformed ? "invalid_event_chunks" : nil))
     }
 
     private func process(_ frame: WireFrame, id: String) async {
@@ -805,7 +824,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
             guard let sequence = frame.sequence, sequence > lastSequence else { return }
             if sequence > lastSequence + 1 {
                 diagnose(.sequenceJump, subscriptionID: id, expected: lastSequence + 1, actual: sequence)
-                emit(.gap)
+                emit(.gap(reason: "sequence_jump"))
             }
             lastSequence = sequence
             if let wire = frame.event, let event = ModelMonitorEvent(wire: wire) {
@@ -815,7 +834,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
         case "gap":
             diagnose(.serverGap, subscriptionID: id, actual: frame.sequence)
             if let sequence = frame.sequence, sequence > lastSequence { lastSequence = sequence }
-            emit(.gap)
+            emit(.gap(component: frame.component, reason: frame.reason))
         case "error":
             if frame.error?.code == "subscription_ended" {
                 await endSubscription()
@@ -900,9 +919,11 @@ fileprivate struct WireFrame: Decodable {
     let error: WireError?
     let data: String?
     let final: Bool?
+    let component: String?
+    let reason: String?
 
     enum CodingKeys: String, CodingKey {
-        case channel, type, sequence, event, error, data, final
+        case channel, type, sequence, event, error, data, final, component, reason
         case subscriptionID = "subscription_id"
     }
 }

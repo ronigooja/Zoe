@@ -252,7 +252,7 @@ final class ModelMonitorChannelTests: XCTestCase {
         var buffer = ModelMonitorBuffer()
         let event = ModelMonitorEvent(component: "steward", callID: "c", time: nil, kind: .request, payload: nil, truncated: false)
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(event)))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap()))
         buffer.append(ModelMonitorEntry(id: 3, kind: .event(ModelMonitorEvent(component: "worker", callID: "d", time: nil, kind: .response, payload: nil, truncated: false))))
         XCTAssertEqual(buffer.entries.map(\.id), [1, 2, 3])
         XCTAssertEqual(buffer.visibleEntries(component: "steward").map(\.id), [1, 2])
@@ -327,7 +327,7 @@ final class ModelMonitorChannelTests: XCTestCase {
         let worker = ModelMonitorEvent(component: "worker", callID: "w", time: nil, kind: .request, payload: nil, truncated: false)
         let unknown = ModelMonitorEvent(component: "future_component", callID: "u", time: nil, kind: .request, payload: nil, truncated: false)
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(opencode)))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap()))
         buffer.append(ModelMonitorEntry(id: 3, kind: .event(worker)))
         buffer.append(ModelMonitorEntry(id: 4, kind: .event(unknown)))
         // Overview omits OpenCode events but keeps gaps and unknown components, whose unchanged fallback is Overview-only.
@@ -444,7 +444,7 @@ final class ModelMonitorChannelTests: XCTestCase {
             ModelMonitorEntry(id: id, kind: .event(ModelMonitorEvent(component: component, callID: callID, time: nil, kind: .request, payload: nil, truncated: false)))
         }
         feed.append(event(1, "worker", "worker-call"))
-        feed.append(ModelMonitorEntry(id: 2, kind: .gap))
+        feed.append(ModelMonitorEntry(id: 2, kind: .gap()))
         for index in 0..<5 {
             feed.append(event(3 + index, "opencode_context", "oc-\(index)"))
         }
@@ -455,6 +455,36 @@ final class ModelMonitorChannelTests: XCTestCase {
         XCTAssertEqual(feed.visibleEntries(component: "opencode_context").map(\.id), [2, 3, 4, 5, 6, 7])
         XCTAssertNotNil(feed.callLabels(component: "opencode_context")["oc-4"])
         XCTAssertNil(feed.callLabels(component: "opencode_context")["worker-call"])
+    }
+
+    func testScopedServerGapFrameCarriesComponentAndReasonAndOldFrameStaysGlobal() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        let id = try await subscribeLive(socket, &updates)
+
+        await socket.push(Data(#"{"channel":"model_monitor","type":"gap","subscription_id":"\#(id)","sequence":1,"component":"worker_rotation","reason":"queue_overflow"}"#.utf8))
+        let scoped = try await next(&updates)
+        XCTAssertEqual(scoped, .entry(ModelMonitorEntry(id: 1, kind: .gap(component: "worker_rotation", reason: "queue_overflow"))))
+
+        await socket.push(Data(#"{"channel":"model_monitor","type":"gap","subscription_id":"\#(id)","sequence":2}"#.utf8))
+        let legacy = try await next(&updates)
+        XCTAssertEqual(legacy, .entry(ModelMonitorEntry(id: 2, kind: .gap())))
+        await channel.stop()
+    }
+
+    func testScopedGapsAreVisibleOnlyWhereTheirComponentBelongs() {
+        var feed = ModelMonitorFeed()
+        feed.append(ModelMonitorEntry(id: 1, kind: .gap(component: "worker", reason: "queue_overflow")))
+        feed.append(ModelMonitorEntry(id: 2, kind: .gap(component: "worker_rotation", reason: "queue_overflow")))
+        feed.append(ModelMonitorEntry(id: 3, kind: .gap(component: "opencode_context", reason: "queue_overflow")))
+        feed.append(ModelMonitorEntry(id: 4, kind: .gap()))
+        XCTAssertEqual(feed.visibleEntries(component: nil).map(\.id), [1, 2, 4])
+        XCTAssertEqual(feed.visibleEntries(component: "worker").map(\.id), [1, 4])
+        XCTAssertEqual(feed.visibleEntries(component: "worker_rotation").map(\.id), [2, 4])
+        XCTAssertEqual(feed.visibleEntries(component: "opencode_context").map(\.id), [3, 4])
+        XCTAssertEqual(feed.visibleEntries(component: "steward").map(\.id), [4])
     }
 
     func testShortCallLabelsAreUniqueAndKeepFullIDForShortInputs() {
