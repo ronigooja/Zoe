@@ -179,15 +179,21 @@ final class ModelMonitorSpanTests: XCTestCase {
 
     // MARK: Copy and presentation
 
-    func testCopyStillUsesTheCompleteOriginalPayload() {
-        let (text, spans) = build([("user", "remember", true), ("assistant", "ok", true)])
-        let payload = JSONValue.object(["text": .string(text)])
-        let value = ModelMonitorEvent(component: "opencode_context", callID: "c", time: nil, kind: .request, payload: payload,
-                                      truncated: false, conversationID: "conv", requestSpans: spans)
-        let plain = ModelMonitorEvent(component: "opencode_context", callID: "c", time: nil, kind: .request, payload: payload,
-                                      truncated: false, conversationID: "conv")
-        XCTAssertEqual(value.formattedPayload, plain.formattedPayload)
-        XCTAssertTrue(value.formattedPayload!.contains("remember"))
+    func testDisplayCopyAndLocalSnapshotNeverReconstructEarlierBody() throws {
+        let first = build([("user", "already sent", true)])
+        let second = build([("assistant", "new body", true)])
+        var feed = ModelMonitorFeed()
+        feed.append(ModelMonitorEntry(id: 1, kind: event(id: "a", text: first.text, spans: first.spans).kind))
+        feed.append(ModelMonitorEntry(id: 2, kind: event(id: "b", text: second.text, spans: second.spans).kind))
+        let value = eventValue(try XCTUnwrap(feed.visibleEntries(component: "opencode_context").last))
+        let expected = JSONValue.object(["text": .string(second.text)])
+        XCTAssertEqual(value.readableText(embeddedJSON: true), second.text)
+        let copy = try XCTUnwrap(value.formattedPayload)
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: Data(copy.utf8)), expected)
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot(component: "opencode_context")) as? [String: Any])
+        let entries = try XCTUnwrap(snapshot["entries"] as? [[String: Any]])
+        let request = try XCTUnwrap(entries.last)
+        XCTAssertEqual(request["payload"] as? [String: String], ["text": second.text])
     }
 
     func testSpanBackedRenderDoesNotTouchNonOpenCodeText() {

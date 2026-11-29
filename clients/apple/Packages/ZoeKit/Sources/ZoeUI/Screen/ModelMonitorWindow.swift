@@ -556,7 +556,7 @@ private struct ModelMonitorEventRow: View {
                 .font(.caption).foregroundStyle(.orange)
         }
         // Display shows readable text; Copy still copies the complete formatted JSON.
-        if let payload = event.payload, let full = event.formattedPayload {
+        if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
             let preview = ModelMonitorPreview(whole)
