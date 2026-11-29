@@ -371,11 +371,11 @@ final class ModelMonitorChannelTests: XCTestCase {
         for chunk in chunkFrames(largeEventFrame(id, sequence: 1, callID: "big"), id: id, pieces: 3) {
             await socket.push(chunk)
         }
-        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else {
+        guard case let .entry(entry) = try await next(&updates), case let .event(reassembled) = entry.kind else {
             return XCTFail("expected reassembled event")
         }
-        XCTAssertEqual(event.callID, "big")
-        XCTAssertEqual(event.payloadText?.count, 40_000)
+        XCTAssertEqual(reassembled.callID, "big")
+        XCTAssertEqual(reassembled.payloadText?.count, 40_000)
 
         await socket.push(event(id, sequence: 2, callID: "after"))
         let after = try await next(&updates)
