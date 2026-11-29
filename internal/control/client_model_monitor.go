@@ -47,7 +47,6 @@ func (c *clientSocket) handleMonitorFrame(data []byte) {
 		Type                   string `json:"type"`
 		ID                     string `json:"subscription_id"`
 		IncludeOpenCodeContext bool   `json:"include_opencode_context"`
-		ServerRequestDelta     bool   `json:"server_request_delta"`
 	}
 	if json.Unmarshal(data, &f) != nil {
 		return
@@ -78,12 +77,8 @@ func (c *clientSocket) handleMonitorFrame(data []byte) {
 			source = modelmonitor.Subscribe()
 		}
 		ctx, cancel := context.WithCancel(c.ctx)
-		m := &monitorSubscription{id: f.ID, source: source, cancel: cancel, done: make(chan struct{})}
+		m := &monitorSubscription{id: f.ID, source: source, cancel: cancel, done: make(chan struct{}), baselines: make(monitorRequestBaselines)}
 		ack := map[string]any{"channel": "model_monitor", "type": "subscribed", "subscription_id": f.ID}
-		if f.ServerRequestDelta {
-			m.baselines = make(monitorRequestBaselines)
-			ack["server_request_delta"] = true
-		}
 		c.monitor = m
 		if c.monitorWrite(ack) != nil {
 			source.Close()
@@ -206,33 +201,23 @@ func (c *clientSocket) runMonitor(ctx context.Context, m *monitorSubscription) {
 }
 
 func (m *monitorSubscription) eventFrame(sequence uint64, maxBytes int64, event modelmonitor.Event) (map[string]any, monitorRequestUpdate) {
+	update := m.baselines.prepare(sequence, &event)
 	frame := map[string]any{"channel": "model_monitor", "type": "event", "subscription_id": m.id, "sequence": sequence, "event": event}
-	update := m.baselines.prepare(sequence, event)
-	if event.ConversationID == "" && !event.ConversationStart && !event.Incomplete && len(event.RequestMessages) == 0 && len(event.RequestSpans) == 0 {
+	if event.ConversationID == "" && !event.ConversationStart && len(event.RequestSpans) == 0 {
 		return frame, update
 	}
 	// Marshal uses at least as many bytes as the writer (which doesn't escape
-	// HTML). Prefer the original payload over additive metadata on small frames.
+	// HTML). Prefer the body over additive metadata on small frames.
 	tooLarge := func() bool {
 		b, err := json.Marshal(frame)
 		return err == nil && int64(len(b)) > maxBytes
 	}
-	if delta := m.baselines.delta(update, event.ConversationStart); delta != nil {
-		frame["event"] = monitorRequestDeltaEvent{Event: event, Delta: delta}
-		if !tooLarge() {
-			return frame, update
-		}
-		frame["event"] = event
-	}
 	if tooLarge() {
-		event.RequestMessages = nil
 		event.RequestSpans = nil
-		update.baseline = monitorRequestBaseline{}
 		frame["event"] = event
 		if tooLarge() {
 			event.ConversationID = ""
 			event.ConversationStart = false
-			event.Incomplete = false
 			frame["event"] = event
 		}
 	}

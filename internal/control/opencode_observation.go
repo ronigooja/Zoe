@@ -128,6 +128,10 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 }
 
 func matchesOpenCodeText(text string, messages []modelmonitor.RequestMessage) bool {
+	return openCodeMessageText(messages) == text
+}
+
+func openCodeMessageText(messages []modelmonitor.RequestMessage) string {
 	var blocks []string
 	for _, msg := range messages {
 		label := msg.Role
@@ -139,5 +143,5 @@ func matchesOpenCodeText(text string, messages []modelmonitor.RequestMessage) bo
 		}
 		blocks = append(blocks, label+":\n"+msg.Text)
 	}
-	return strings.Join(blocks, "\n\n") == text
+	return strings.Join(blocks, "\n\n")
 }

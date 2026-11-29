@@ -58,7 +58,7 @@ func TestModelMonitorOversizeEndsSubscription(t *testing.T) {
 	}
 }
 
-func TestModelMonitorOptionalMessagesDoNotExpandSmallFrames(t *testing.T) {
+func TestModelMonitorIngressMessagesAreNotOnTheWire(t *testing.T) {
 	_, base, key := clientSocketFixture(t, nil)
 	c := dialClientSocket(t, base, key, "")
 	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub"}`)
@@ -68,8 +68,8 @@ func TestModelMonitorOptionalMessagesDoNotExpandSmallFrames(t *testing.T) {
 	modelmonitor.Publish(modelmonitor.Event{Component: "worker", CallID: "call", Time: time.Now().UTC(), Type: "request", Payload: payload,
 		ConversationID: "conversation", ConversationStart: true, RequestMessages: []modelmonitor.RequestMessage{{Role: "user", Text: text}}})
 	f := readClientSocket(t, c)
-	var event modelmonitor.Event
-	if json.Unmarshal(f["event"], &event) != nil || string(event.Payload) != string(payload) || event.ConversationID != "conversation" || !event.ConversationStart || len(event.RequestMessages) != 0 || event.Truncated {
+	event := assertMonitorBody(t, f["event"], payload)
+	if event.ConversationID != "conversation" || !event.ConversationStart || event.Truncated {
 		t.Fatalf("unexpected small-frame result: type=%s", f["type"])
 	}
 }
@@ -95,6 +95,16 @@ func TestModelMonitorDropsSpansBeforePayloadOrCaptureFlagsToFitFrame(t *testing.
 	if !bytes.Equal(base, trimmed) {
 		t.Fatal("optional spans displaced the original payload or flags")
 	}
+	minimalEvent := event
+	minimalEvent.ConversationID = ""
+	minimalEvent.RequestSpans = nil
+	minimalFrame, _ := m.eventFrame(1, 4096, minimalEvent)
+	minimal, _ := json.Marshal(minimalFrame)
+	trimmedFrame, _ = m.eventFrame(1, int64(len(minimal)), event)
+	trimmed, _ = json.Marshal(trimmedFrame)
+	if !bytes.Equal(minimal, trimmed) {
+		t.Fatal("optional conversation metadata displaced the original payload or flags")
+	}
 }
 
 func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
@@ -110,11 +120,11 @@ func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
 	})
 	s, base, key := clientSocketFixture(t, nil)
 	c := dialClientSocket(t, base, key, "")
-	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","server_request_delta":true}`)
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub"}`)
 	_ = readClientSocket(t, c)
-	request := monitorDeltaMessageEvent("worker", "conversation", "private-request")
+	request := monitorClientEvent("register", "conversation", "chat", "private-request", "private-input")
 	modelmonitor.Publish(request)
-	assertMonitorDelta(t, readClientSocket(t, c)["event"], nil)
+	assertMonitorBody(t, readClientSocket(t, c)["event"], request.Payload)
 	s.clientSockets.mu.Lock()
 	socket := s.clientSockets.devices["instance"]
 	s.clientSockets.mu.Unlock()
@@ -146,10 +156,10 @@ func TestModelMonitorContentionShedsWithoutClosingSocket(t *testing.T) {
 	if f := readClientSocket(t, c); string(f["type"]) != `"event"` || string(f["sequence"]) != "3" {
 		t.Fatalf("subscription did not survive: %s", f)
 	} else {
-		assertMonitorDelta(t, f["event"], nil)
+		assertMonitorBody(t, f["event"], request.Payload)
 	}
 	modelmonitor.Publish(request)
-	assertMonitorDelta(t, readClientSocket(t, c)["event"], &monitorRequestDelta{3, 1, "messages"})
+	assertMonitorBody(t, readClientSocket(t, c)["event"], json.RawMessage(`{"model":"example-model","options":{"temperature":0},"style":"chat"}`), "private-request", "private-input")
 	writeClientSocket(t, c, `{"channel":"unknown"}`)
 	if f := readClientSocket(t, c); string(f["channel"]) != `"transport"` {
 		t.Fatalf("socket unusable: %s", f)
