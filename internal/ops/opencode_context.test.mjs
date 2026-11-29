@@ -36,6 +36,10 @@ test("captures request settings structurally without exporting credentials or en
   assert.deepEqual(requestSettings({ input: "message", model: "" }, []), { tools: [] })
   assert.equal(requestSettings({ input: "message", previous_response_id: "opaque" }, []), undefined)
   assert.equal(requestSettings({ input: "message", previous_interaction_id: "opaque" }, []), undefined)
+  assert.deepEqual(requestSettings({ input: "message", functions: [{ name: "read" }] }, []), { options: { functions: [{ name: "read" }] } })
+  assert.equal(requestSettings({ input: "message", cachedContent: "opaque" }, []), undefined)
+  assert.equal(requestSettings({ input: [{ type: "unknown" }] }, []), undefined)
+  assert.equal(requestSettings({ messages: [{ role: "user", content: "message" }], tools: null }, []), undefined)
 })
 
 test("decodes real SSE text and tool deltas without duplicating them", async () => {

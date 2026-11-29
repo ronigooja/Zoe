@@ -43,10 +43,20 @@ export function requestSettings(body, secrets) {
   const fields = {}
   if (typeof body.model === "string" && body.model !== "") fields.model = body.model
   if (Array.isArray(body.tools)) fields.tools = body.tools
-  else if (!Object.hasOwn(body, "tools") && !referencesContext(body) &&
-    (Array.isArray(body.messages) || Array.isArray(body.input) || typeof body.input === "string")) fields.tools = []
+  else if (hasKnownEmptyTools(body)) fields.tools = []
   if (Object.keys(options).length) fields.options = options
   return Object.keys(fields).length ? cleanValue(fields, secrets) : undefined
+}
+
+function hasKnownEmptyTools(body) {
+  if (referencesContext(body) || (body.type !== undefined && body.type !== "response.create") ||
+    ["tools", "functions", "functionDeclarations", "function_declarations", "toolsets", "toolset", "tool_resources", "tool_config", "toolConfig", "cachedContent", "cached_content"].some(key => Object.hasOwn(body, key))) return false
+  const messages = Array.isArray(body.messages)
+  const responses = Array.isArray(body.input) || typeof body.input === "string"
+  if (messages === responses || body.contents != null || body.systemInstruction != null || body.system_instruction != null) return false
+  if (messages) return body.type === undefined && body.input == null && body.instructions == null && body.messages.every(item => roles.has(item?.role))
+  return body.messages == null && body.system == null && (!Array.isArray(body.input) || body.input.every(item =>
+    roles.has(item?.role) || ["reasoning", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"].includes(item?.type)))
 }
 
 function textOf(value) {
