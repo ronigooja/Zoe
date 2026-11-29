@@ -30,6 +30,7 @@
 "Remote control" = "Remote control";
 "Enable %@" = "Enable %@";
 "Auto-off after (minutes)" = "Auto-off after (minutes)";
+"0 means no auto-off" = "0 means no auto-off";
 "Use real mouse and keyboard (headed)" = "Use real mouse and keyboard (headed)";
 "Headed mode moves your real mouse and takes keyboard focus." = "Headed mode moves your real mouse and takes keyboard focus.";
 "Off" = "Off";

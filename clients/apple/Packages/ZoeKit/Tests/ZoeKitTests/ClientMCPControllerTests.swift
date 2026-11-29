@@ -172,6 +172,47 @@ final class ClientMCPControllerTests: XCTestCase {
         XCTAssertTrue(terminated)
     }
 
+    func testZeroDisarmsTimerCallsDoNotRearmAndPositiveRearms() async throws {
+        let child = FakeMCPChild(), transport = RecordingTransport(), clock = ManualMCPClock()
+        let registry = try ClientMCPRegistry(store: InMemoryMCPRegistryStore())
+        let controller = ClientMCPController(registry: registry, permissions: AllowedPermissions(), clock: clock, transport: transport) { _, _ in child }
+        try await controller.enable("agent-desktop")
+        await controller.connectionOpened()
+        try await waitFor { await clock.sleepers == [1800] }
+        try await controller.setIdleTimeout(0, for: "agent-desktop")
+        try await waitFor { await clock.sleepers.isEmpty }
+        await controller.receive(call("no-timer"))
+        try await waitFor { await child.calls.count == 1 }
+        await clock.advance(3600)
+        let status = await controller.statuses["agent-desktop"]
+        let requested = await clock.requested
+        XCTAssertEqual(status, .on)
+        XCTAssertFalse(requested.contains(0))
+        try await controller.setIdleTimeout(60, for: "agent-desktop")
+        try await waitFor { await clock.sleepers == [60] }
+        await clock.advance(60)
+        try await waitFor { await controller.statuses["agent-desktop"] == .off }
+        try await waitFor { await child.terminated }
+    }
+
+    func testZeroAtEnableStillAllowsManualDisable() async throws {
+        let child = FakeMCPChild(), transport = RecordingTransport(), clock = ManualMCPClock()
+        let registry = try ClientMCPRegistry(store: InMemoryMCPRegistryStore(entries: [.init(id: "agent-desktop", command: "agent-desktop", idleTimeoutSeconds: 0)]))
+        let controller = ClientMCPController(registry: registry, permissions: AllowedPermissions(), clock: clock, transport: transport) { _, _ in child }
+        try await controller.enable("agent-desktop")
+        await controller.connectionOpened()
+        await controller.receive(call("zero"))
+        try await waitFor { await child.calls.count == 1 }
+        await clock.advance(3600)
+        let status = await controller.statuses["agent-desktop"]
+        let requested = await clock.requested
+        XCTAssertEqual(status, .on)
+        XCTAssertFalse(requested.contains(0))
+        await controller.disable("agent-desktop")
+        let terminated = await child.terminated
+        XCTAssertTrue(terminated)
+    }
+
     func testUnexpectedExitDoesNotAffectOtherMCP() async throws {
         let harness = ChildHarness(), transport = RecordingTransport()
         let registry = try ClientMCPRegistry(store: InMemoryMCPRegistryStore(), defaults: [.agentDesktop, .init(id: "other", command: "other")])

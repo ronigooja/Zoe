@@ -26,7 +26,7 @@ The server never supplies a command, argument or path for the client to run; it 
 
 Client MCP tools follow the [Worker's OpenCode permissions](../data-flows.md#worker-tool-permissions). The client switch and device routing checks still gate access to the Mac.
 
-Each MCP has its own switch, default off, and its own auto-off timer, shown beside the switch. Turning a switch off or letting its timer expire terminates the child process and fails that MCP's pending requests with `mcp_disabled`. Other MCPs are unaffected. Any `tools/call` for that MCP resets its idle timer. Client settings own the timer, with a default of 30 minutes; it is not a server limit.
+Each MCP has its own switch, off at every client launch, and an auto-off setting beside it. The setting is client-owned and defaults to 30 minutes; 0 disables idle auto-off without changing the switch. Any `tools/call` for that MCP resets its timer when auto-off is enabled. Turning a switch off or letting its timer expire terminates the child process and fails that MCP's pending requests with `mcp_disabled`. Other MCPs are unaffected.
 
 Launch options belong to the registry entry and are set only by the user in client settings, never by the model or server. Changing one restarts that child process: pending requests fail with `mcp_restarted` and refs or sessions the MCP issued before the restart are invalid. For `agent-desktop mcp`, the option `headed` defaults to off; the process starts without `--headed`, so actions are semantic and do not move the user's pointer or focus. With it on, `--headed` is added and click, type, clear and scroll try physical input first.
 

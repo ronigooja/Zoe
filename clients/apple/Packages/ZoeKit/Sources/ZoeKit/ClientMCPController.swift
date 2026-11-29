@@ -134,7 +134,7 @@ public actor ClientMCPController {
     }
 
     public func setIdleTimeout(_ seconds: TimeInterval, for id: String) throws {
-        guard !shuttingDown, seconds > 0, seconds.isFinite, var entry = registry.entries.first(where: { $0.id == id }) else { return }
+        guard !shuttingDown, seconds >= 0, seconds.isFinite, var entry = registry.entries.first(where: { $0.id == id }) else { return }
         entry.idleTimeoutSeconds = seconds
         try save(entry)
         if children[id] != nil { resetTimer(entry) }
@@ -361,7 +361,9 @@ public actor ClientMCPController {
     }
 
     private func resetTimer(_ entry: ClientMCPEntry) {
-        timers[entry.id]?.cancel()
+        timers.removeValue(forKey: entry.id)?.cancel()
+        timerTokens.removeValue(forKey: entry.id)
+        guard entry.idleTimeoutSeconds != 0 else { return }
         let token = UUID()
         timerTokens[entry.id] = token
         let clock = clock

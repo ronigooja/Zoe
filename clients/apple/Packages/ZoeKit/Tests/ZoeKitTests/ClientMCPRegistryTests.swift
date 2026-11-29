@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import ZoeKit
 
@@ -21,5 +22,20 @@ final class ClientMCPRegistryTests: XCTestCase {
         let resolver = PATHMCPExecutableResolver(path: "/usr/bin:/bin")
         XCTAssertNotNil(resolver.resolve("sh"))
         XCTAssertNil(resolver.resolve("zoe-nonexistent-mcp-command"))
+    }
+
+    func testUserDefaultsRoundTripsZeroAndLaunchesOff() throws {
+        let suite = "ClientMCPRegistryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = UserDefaultsMCPRegistryStore(defaults: defaults)
+        var registry = try ClientMCPRegistry(store: store)
+        var entry = registry.entries[0]
+        entry.idleTimeoutSeconds = 0
+        entry.enabled = true
+        try registry.replace([entry])
+        let loaded = try ClientMCPRegistry(store: store).entries[0]
+        XCTAssertEqual(loaded.idleTimeoutSeconds, 0)
+        XCTAssertFalse(loaded.enabled)
     }
 }

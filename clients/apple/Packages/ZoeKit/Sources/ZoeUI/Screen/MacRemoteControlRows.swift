@@ -25,15 +25,17 @@ enum PermissionGuidance {
 }
 
 enum RemoteControlIdleTimeout {
-    static let range = 1...1440
+    static let range = 0...1440
 
     static func clampedMinutes(_ value: Int) -> Int {
-        min(max(value, range.lowerBound), range.upperBound)
+        if value == 0 { return 0 }
+        return min(max(value, 1), range.upperBound)
     }
 
     static func minutes(fromSeconds seconds: TimeInterval) -> Int {
-        guard seconds.isFinite else { return range.lowerBound }
-        let minutes = min(max((seconds / 60).rounded(), Double(range.lowerBound)), Double(range.upperBound))
+        guard seconds.isFinite else { return 1 }
+        if seconds == 0 { return 0 }
+        let minutes = min(max((seconds / 60).rounded(), 1), Double(range.upperBound))
         return Int(minutes)
     }
 
@@ -87,6 +89,8 @@ private struct MacRemoteControlRow: View {
                         if !focused { applyIdleMinutes() }
                     }
                     .focused($minutesFocused)
+                Text(uiText("0 means no auto-off"))
+                    .font(.caption).foregroundStyle(.secondary)
                 Spacer()
             }
             if let reason = row.permissionNeeded {
