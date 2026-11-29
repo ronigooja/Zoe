@@ -59,36 +59,3 @@ func TestEnvironmentAndFiltering(t *testing.T) {
 		}
 	})
 }
-
-func TestModelCallFullInputAndLevelBoundary(t *testing.T) {
-	for _, level := range []Level{Debug, Info, Warn, Error} {
-		out := capture(t)
-		SetLevel(level)
-		input := strings.Repeat("x", 20000)
-		call := NewModelCall("register", UserHash("private-owner"), 1, "")
-		call.Input("full instructions", input)
-		call.Output("raw model output")
-		call.Result("parsed result", "none")
-		if level == Debug {
-			for _, text := range []string{input, "full instructions", "raw model output", "parsed result", "model_call_input", "model_call_output", "model_call_result"} {
-				if !strings.Contains(out.String(), text) {
-					t.Errorf("missing complete debug field (%d characters)", len(text))
-				}
-			}
-		} else if out.Len() != 0 {
-			t.Fatal("content outside DEBUG")
-		}
-		if strings.Contains(out.String(), "private-owner") {
-			t.Fatal("raw owner logged")
-		}
-	}
-}
-
-func TestModelCallParentFields(t *testing.T) {
-	if fields := NewModelCall("register", "fixture", 1, "").fields(); strings.Contains(fields, "parent_call_id=") {
-		t.Fatalf("absent parent was logged: %s", fields)
-	}
-	if fields := NewModelCall("fixture", "fixture", 2, "parent").fields(); !strings.Contains(fields, `parent_call_id="parent"`) {
-		t.Fatalf("parent was not retained: %s", fields)
-	}
-}

@@ -373,13 +373,13 @@ class PersonMemoryContractTests(unittest.TestCase):
         self.assertEqual(self.vector_calls, [])
         self.assertEqual(self.db.connection.execute("SELECT count(*) FROM zoe_person_ingest_manifests").fetchone()[0], 0)
 
-    def test_write_diagnostics_are_debug_only(self):
+    def test_write_diagnostics_are_metadata_only(self):
         for level in ("INFO", "DEBUG"):
             with self.assertLogs("zoe.memory.api", level=level) as logs:
                 self.backend.write("owner", level, "private-request", time.monotonic() + 5)
             output = "\n".join(logs.output)
-            self.assertEqual("private-request" in output, level == "DEBUG")
-            self.assertEqual("model_output=" in output, level == "DEBUG")
+            self.assertNotIn("private-request", output)
+            self.assertNotIn("model_output=", output)
 
     def test_planning_failure_is_not_uncertain_and_is_safe_to_retry(self):
         self.memory.llm.generate_response.return_value = "invalid"

@@ -18,15 +18,14 @@ class Mem0ContentLogFilter(logging.Filter):
     """Mem0 2.2 logs memory contents at INFO and can echo them on failures."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return not record.name.startswith("mem0") or logging.getLogger().isEnabledFor(logging.DEBUG)
+        return record.name != "mem0" and not record.name.startswith("mem0.")
 
 
 def configure_logging() -> None:
     level = logging.DEBUG if os.environ.get("ZOE_LOG_LEVEL", "info").lower() == "debug" else logging.INFO
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     logging.getLogger().setLevel(level)
-    # Transport debug logs may contain credentials. Content debugging is scoped
-    # to Zoe/Mem0 rather than HTTP libraries.
+    # Transport debug logs may contain credentials and payloads.
     for name in ("httpx", "httpcore", "openai", "urllib3"):
         logging.getLogger(name).setLevel(logging.WARNING)
     for handler in logging.getLogger().handlers:

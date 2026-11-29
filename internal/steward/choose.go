@@ -108,9 +108,7 @@ func (c *Client) ChooseLatest(ctx context.Context, load func(context.Context) (I
 	ctx, cancel := context.WithTimeout(ctx, effective)
 	defer cancel()
 	var refs map[string]map[string]struct{}
-	call := logging.ModelCallFromContext(ctx, "steward")
 	defer func() {
-		call.Result(choice, errorKind(resultErr))
 		var oversized *InputLimitError
 		if resultErr != nil && !errors.As(resultErr, &oversized) {
 			logging.Errorf("steward status=choose_failed error_kind=%s", errorKind(resultErr))
@@ -132,12 +130,10 @@ func (c *Client) ChooseLatest(ctx context.Context, load func(context.Context) (I
 		if limit := c.limits.Int("steward_input_max_bytes"); len(data) > limit {
 			return "", &InputLimitError{Bytes: len(data), Limit: limit}
 		}
-		call.Input(c.instructions, string(data))
 		attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
 		defer cancel()
 		return c.transport.Complete(attemptCtx, c.instructions, string(data))
 	}, c.retryJitter, c.retrySleep)
-	call.Output(output)
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}

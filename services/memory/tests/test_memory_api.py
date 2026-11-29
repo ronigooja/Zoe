@@ -283,7 +283,7 @@ class MemoryAPITests(unittest.TestCase):
         self.assertNotIn("secret-marker", output)
         self.assertEqual(client.calls, 3)
 
-    def test_ingest_content_debug_only_and_deadline(self):
+    def test_ingest_metadata_only_and_deadline(self):
         self.memory.llm.generate_response.return_value = '{"memory":[{"text":"private-fact"}]}'
         request_logged = threading.Event()
         log_info = LOG.info
@@ -302,7 +302,7 @@ class MemoryAPITests(unittest.TestCase):
                 self.assertTrue(request_logged.wait(2), "request log was not emitted")
             output = "\n".join(logs.output)
             for content in ("private-transcript", "private-fact", PROMPTS.memory_ingest):
-                self.assertEqual(content in output, level.lower() == "debug")
+                self.assertNotIn(content, output)
             for private in ("secret-marker", "lineage/owner"):
                 self.assertNotIn(private, output)
             self.assertIn("memory_api request kind=ingest status=200 elapsed_ms=", output)
@@ -409,7 +409,7 @@ class MemoryAPITests(unittest.TestCase):
         self.assertEqual(self.memory.db.connection.execute("SELECT content FROM messages").fetchall(), [("b",)])
         self.assertEqual(self.request("/v1/memory/delete-all", {"user": "a"})[0], 200)
 
-    def test_content_debug_only_and_never_token(self):
+    def test_logs_are_metadata_only_at_all_levels(self):
         client = _ResponsesClient(SimpleNamespace(output_text='{"operations":[{"op":"add","text":"private-fact"}]}'))
         self.memory.llm = _adapter(client)
         root = logging.getLogger()
@@ -424,17 +424,15 @@ class MemoryAPITests(unittest.TestCase):
                 with patch.dict("os.environ", {"ZOE_LOG_LEVEL": level}):
                     configure_logging()
                 self.assertEqual(self.request("/v1/memory/write", {"user": "lineage/owner", "request": "private-query", "op_id": str(time.monotonic_ns())})[0], 200)
+                self.assertEqual(self.request("/v1/memory/search", {"user": "lineage/owner", "request": "private-search"})[0], 200)
                 logging.getLogger("mem0.memory.main").info("private-mem0")
                 self.request("/healthz", token="wrong-token", method="GET")
                 output = stream.getvalue()
-                for content in ("private-query", "private-fact"):
-                    self.assertEqual(content in output, level.lower() == "debug")
+                for content in ("private-query", "private-search", "private-fact", "private-mem0", "model_input=", "model_output=", PROMPTS.memory_write):
+                    self.assertNotIn(content, output)
                 self.assertNotIn("secret-marker", output)
                 self.assertNotIn("wrong-token", output)
                 self.assertNotIn("lineage/owner", output)
-                self.assertEqual("model_input=" in output, level == "debug")
-                self.assertEqual("model_output=" in output, level == "debug")
-                self.assertEqual(PROMPTS.memory_write in output, level == "debug")
                 self.assertIn("memory_api llm_call component=memory_write status=ok error_kind=none elapsed_ms=", output)
                 self.assertIn("memory_api request kind=write status=200 elapsed_ms=", output)
         finally:

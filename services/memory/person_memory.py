@@ -252,7 +252,6 @@ class PersonMemory:
         result = self.memory.search(query, filters={"user_id": person_user_id(user)}, top_k=top_k, rerank=False)
         items = [{"id": item["id"], "text": item["memory"], "score": item.get("score", 0.0)}
                  for item in result.get("results", [])]
-        LOG.debug("memory_api search query=%r results=%r", query, items)
         return items
 
     def search(self, user: str, query: str, top_k: int, deadline: float) -> dict[str, Any]:
@@ -305,7 +304,6 @@ class PersonMemory:
                     "existing_memories": [item["text"] for item in existing],
                 }, ensure_ascii=False)},
             ]
-            LOG.debug("memory_api write model_input=%r", messages)
             timeout_token = set_request_timeout(check_deadline(deadline))
             started = time.monotonic()
             status, error_kind = "error", "backend_unavailable"
@@ -322,7 +320,6 @@ class PersonMemory:
                 reset_request_timeout(timeout_token)
                 LOG.info("memory_api llm_call component=memory_write status=%s error_kind=%s elapsed_ms=%d",
                          status, error_kind, (time.monotonic() - started) * 1000)
-            LOG.debug("memory_api write model_output=%r", raw)
             operations = validate_operations(raw, self.limits)  # Validate the ENTIRE output before any write.
             resolved = []
             for item in operations:
@@ -487,7 +484,6 @@ class PersonMemory:
                                             json.loads(saved[0]), deadline)
             if row and row[2] == "manifest":
                 raise MemoryAPIError(409, "ingest_manifest_missing")
-            LOG.debug("memory_api ingest model_input=%r instructions=%r", text, self.prompts.memory_ingest)
             timeout_token = set_request_timeout(check_deadline(deadline))
             started = time.monotonic()
             status, error_kind = "error", "backend_unavailable"
@@ -519,7 +515,6 @@ class PersonMemory:
                     raise MemoryAPIError(502, "output_invalid") from None
                 extracted = facts
                 self._ingest_facts = facts
-                LOG.debug("memory_api ingest model_output=%r", raw)
                 return raw
 
             self.memory.llm.generate_response = generate

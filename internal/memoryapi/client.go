@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/ronigooja/Zoe/internal/logging"
 	"io"
 	"net/http"
 	"net/url"
@@ -70,8 +69,6 @@ func (c *Client) call(ctx context.Context, kind string, input, output any) error
 	if err != nil {
 		return &Error{"request_invalid"}
 	}
-	call := logging.ModelCallFromContext(ctx, "memory_"+kind)
-	call.Input("", string(body))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/v1/memory/"+kind, bytes.NewReader(body))
 	if err != nil {
 		return &Error{"configuration"}
@@ -97,7 +94,6 @@ func (c *Client) call(ctx context.Context, kind string, input, output any) error
 	if err != nil {
 		return &Error{"response_read"}
 	}
-	call.Output(string(data))
 	if resp.StatusCode != http.StatusOK {
 		var failure struct {
 			Kind string `json:"error_kind"`

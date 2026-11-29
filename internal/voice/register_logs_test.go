@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,7 +134,7 @@ func TestRegisterStartLogs(t *testing.T) {
 	assertRegisterLogPrivacy(t, logs.String())
 }
 
-func TestRegisterDebugFullModelCalls(t *testing.T) {
+func TestRegisterDebugLogsAreMetadataOnly(t *testing.T) {
 	f := newRegisterFixture(t)
 	f.owner.OwnerSubjectID = "PRIVATE_OWNER_ID"
 	f.session("debug-session", f.owner.OwnerSubjectID)
@@ -145,49 +144,21 @@ func TestRegisterDebugFullModelCalls(t *testing.T) {
 	logging.SetLevel(logging.Debug)
 	f.rebuild(f.now)
 	f.output = `{"route":"task","request":"PRIVATE_RESTATEMENT"}`
-	sentence := strings.Repeat("s", 20000)
-	if _, err := f.r.Route(context.Background(), f.owner, sentence, f.now); err != nil {
-		t.Fatal(err)
-	}
-	for i, input := range f.inputs {
-		if !strings.Contains(logs.String(), "input="+strconv.Quote(input)) || !strings.Contains(logs.String(), "instructions="+strconv.Quote(f.instructions[i])) {
-			t.Fatal("model input truncated or changed")
-		}
-	}
-	for _, text := range []string{sentence, "output=" + strconv.Quote(f.output), "PRIVATE_COMPACT", "model_call_input", "model_call_output", "model_call_result", "component=register_compact", "component=register"} {
-		if !strings.Contains(logs.String(), text) {
-			t.Errorf("missing debug text (%d characters)", len(text))
-		}
-	}
-	for _, forbidden := range []string{"PRIVATE_OWNER_ID", "Authorization", "Bearer", "https://unused.invalid", "api_key=", "http://127.0.0.1"} {
-		if strings.Contains(logs.String(), forbidden) {
-			t.Errorf("forbidden debug metadata %q", forbidden)
-		}
-	}
-}
-
-func TestRegisterDebugSingleCall(t *testing.T) {
-	f := newRegisterFixture(t)
-	f.output = `{"route":"recall","request":"Retrieve the user's travel preference."}`
-	logs := captureRegisterLogs(t)
-	logging.SetLevel(logging.Debug)
 	if _, err := f.r.Route(context.Background(), f.owner, "PRIVATE_SENTENCE", f.now); err != nil {
 		t.Fatal(err)
 	}
-	for _, input := range f.inputs {
-		if !strings.Contains(logs.String(), "input="+strconv.Quote(input)) {
-			t.Fatal("input changed or truncated")
+	for _, text := range []string{"register_call status=ok route=task", "register status=rebuild owners_built=1 owners_failed=0"} {
+		if !strings.Contains(logs.String(), text) {
+			t.Errorf("missing diagnostic %q", text)
 		}
 	}
-	for _, field := range []string{"attempt=1", "model_call_input", "model_call_output", "model_call_result", "register_call status=ok route=recall"} {
-		if !strings.Contains(logs.String(), field) {
-			t.Errorf("missing %s", field)
+	assertRegisterLogPrivacy(t, logs.String())
+	for _, forbidden := range []string{"PRIVATE_TRANSCRIPT", "instructions=", "model_call_input", "model_call_output", "model_call_result"} {
+		if strings.Contains(logs.String(), forbidden) {
+			t.Errorf("forbidden debug field %q", forbidden)
 		}
 	}
-	if f.calls != 1 || strings.Count(logs.String(), "model_call_result ") != 1 {
-		t.Fatal("expected exactly one model call and result")
-	}
-	if strings.Contains(logs.String(), "parent_call_id=") || strings.Contains(logs.String(), "attempt=2") {
-		t.Fatal("single model call has followup metadata")
+	if f.calls != 2 {
+		t.Fatalf("expected one compact and one routing model call, got %d", f.calls)
 	}
 }

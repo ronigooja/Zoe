@@ -136,21 +136,8 @@ func (r *ContextRegister) RebuildCompactForOwner(ctx context.Context, o Register
 	}
 	callCtx, cancel := context.WithTimeout(ctx, r.compactTimeout)
 	stage = "call_model"
-	call := logging.NewModelCall("register_compact", logging.UserHash(o.OwnerSubjectID), 1, "")
 	input := fmt.Sprintf("Character limit: %d\n\n%s", r.limit, transcript.String())
-	call.Input(r.compactInstruction, input)
-	defer func() {
-		resultKind := "none"
-		if resultErr != nil {
-			resultKind = kind
-		}
-		call.Result(struct {
-			Built bool
-			Stage string
-		}{built, stage}, resultKind)
-	}()
 	output, err := r.compactModel.Complete(callCtx, r.compactInstruction, input)
-	call.Output(output)
 	if err != nil {
 		kind = registerModelErrorKind(callCtx, r.compactModel, err)
 	}

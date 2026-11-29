@@ -77,7 +77,7 @@ func (s *Service) classifyDelegation(parent context.Context, id string) {
 			var candidates []taskCandidate
 			err = s.interactiveModel(ctx, "steward", func() error {
 				var callErr error
-				choice, callErr = s.steward.ChooseLatest(logging.WithUserHash(ctx, logging.UserHash(owner)), func(ctx context.Context) (steward.Input, error) {
+				choice, callErr = s.steward.ChooseLatest(ctx, func(ctx context.Context) (steward.Input, error) {
 					var readErr error
 					snapshot, readErr = stewardSnapshot(ctx, s.db, owner)
 					if readErr != nil {

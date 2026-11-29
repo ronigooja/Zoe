@@ -18,3 +18,11 @@ or an indeterminate response leaves the hold in place.
 
 Implementation locations do not establish conformance. Record any verification under the
 [acceptance boundary](development.md#evidence-and-acceptance).
+
+## Model logging
+
+Zoe operational logs must not contain model instructions, conversation text, model
+requests or replies, tool payloads, or memory queries and results, at any log
+level. Use metadata such as operation, status, duration, and fixed error codes.
+The live [Model Monitor](design/flows/model-monitor.md) and its local API are
+separate from operational logging.

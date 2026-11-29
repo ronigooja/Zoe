@@ -295,13 +295,8 @@ func (s *Service) runUIJob(ctx context.Context, j uiJob) {
 			}
 			logging.Infof("ui_controller_retry attempt=%d category=%s", attempt, controllerInput.PreviousError.Category)
 		}
-		callCtx := logging.WithUserHash(ctx, logging.UserHash(j.o))
-		call := logging.ModelCallFromContext(callCtx, "ui_controller")
-		call.Input(prompt, string(input))
-		output, modelErr := s.uiController.Complete(callCtx, prompt, string(input))
-		call.Output(output)
+		output, modelErr := s.uiController.Complete(ctx, prompt, string(input))
 		if modelErr != nil {
-			call.Result(nil, "model_error")
 			kind := backoff.Classify(modelErr)
 			if kind == backoff.Auth {
 				if store.Record(ctx, "ui_controller", "", kind, s.now(), backoff.Interactive, uiRetryJitter) == nil {
@@ -316,11 +311,9 @@ func (s *Service) runUIJob(ctx context.Context, j uiJob) {
 		}
 		parsed, err = uictl.Parse(output, controllerInput.Screen, mode, s.limits)
 		if err == nil {
-			call.Result(parsed, "")
 			break
 		}
 		code := "validation_failed:" + uictl.FailureCode(err)
-		call.Result(nil, code)
 		if attempt >= (s.limits.Int("ui_output_attempts") - 1) {
 			s.failUIJob(ctx, j, code, false)
 			return

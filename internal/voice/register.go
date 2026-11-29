@@ -142,18 +142,9 @@ func (r *ContextRegister) route(ctx context.Context, owner RegisterOwner, senten
 	}
 	kind = "other"
 	input := "Compact:\n" + layers.Compact + "\nRaw:\n" + layers.Raw + "\nCurrent sentence:\n" + sentence
-	call := logging.NewModelCall("register", logging.UserHash(owner.OwnerSubjectID), 1, "")
-	call.Input(r.registerInstruction, input)
-	defer func() {
-		if resultErr == nil {
-			kind = "none"
-		}
-		call.Result(result, kind)
-	}()
 	output, err := steward.RetryComplete(ctx, func(ctx context.Context) (string, error) {
 		return r.model.Complete(ctx, r.registerInstruction, input)
 	}, r.retryJitter, r.retrySleep)
-	call.Output(output)
 	if err != nil {
 		kind = registerModelErrorKind(ctx, r.model, err)
 		return RouteResult{}, err
