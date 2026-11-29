@@ -63,6 +63,8 @@ Recall appears in Overview and its own tab. Its request and reply use the same c
 
 Payload display is readable text, not a copy format. Quotes, newlines, and literal backslashes in prose are preserved. Show valid JSON objects and arrays as structure, including independently recognizable JSON within OpenCode message and tool text. Do not reinterpret malformed fragments or ordinary prose. Expand reveals the same received body; copy uses that payload.
 
+OpenCode request cards show collapsed sections for verified message and tool spans, tool definitions or changes, and generation parameters. Each section can be opened independently, with controls to expand or collapse all sections. Unindexed text stays literal in its original position without inferred boundaries. This presentation does not change the copied payload or the local snapshot.
+
 ## Persistence and idempotency
 
 The feed is live-only: persist no monitor events or subscription history and replay none. Do not impose monitor-specific ceilings on captured content, queued events, comparison state, or window history. Queue monitor events in order rather than discarding them on writer contention. The window retains entries already displayed while that same instance and window remain open, with any gap visible. Closing the window, changing credentials, or changing instance clears private monitor UI data. Subscription identity is not an idempotency or replay mechanism.

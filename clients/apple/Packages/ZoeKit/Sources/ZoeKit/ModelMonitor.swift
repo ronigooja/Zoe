@@ -66,6 +66,49 @@ public enum ModelMonitorEventKind: String, Equatable, Sendable {
     case toolResult = "tool_result"
 }
 
+public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case message(role: String, complete: Bool)
+        case unindexed
+        case field(key: String)
+    }
+
+    public let id: Int
+    public let kind: Kind
+    public let title: String
+    public var body: String { content.rendered }
+    private let content: Content
+
+    fileprivate init(id: Int, kind: Kind, title: String, content: Content) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.content = content
+    }
+
+    fileprivate enum Content: Equatable, Sendable {
+        case literal(String)
+        case message(String, role: String, complete: Bool, embeddedJSON: Bool)
+        case field(JSONValue, embeddedJSON: Bool)
+
+        var rendered: String {
+            switch self {
+            case let .literal(text): text
+            case let .message(text, role, complete, embeddedJSON):
+                ModelMonitorPayloadText.renderBlock(role, text, complete: complete, embeddedJSON: embeddedJSON)
+            case let .field(value, embeddedJSON):
+                ModelMonitorPayloadText.render(value, embeddedJSON: embeddedJSON)
+            }
+        }
+    }
+}
+
+private struct ModelMonitorRequestDraft {
+    let kind: ModelMonitorRequestSection.Kind
+    let title: String
+    let content: ModelMonitorRequestSection.Content
+}
+
 public struct ModelMonitorEvent: Equatable, Sendable {
     public let component: String
     public let callID: String
@@ -111,6 +154,54 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         guard let structure = requestStructure else { return body }
         let rendered = ModelMonitorPayloadText.render(structure, embeddedJSON: embeddedJSON)
         return body.isEmpty ? rendered : body + "\n\n" + rendered
+    }
+
+    public func requestSections(embeddedJSON: Bool) -> [ModelMonitorRequestSection]? {
+        guard requestContext, case let .object(object)? = payload else { return nil }
+        let literal = truncated || incomplete
+        var drafts: [ModelMonitorRequestDraft] = []
+        if let text = payloadText, !text.isEmpty {
+            drafts += Self.textDrafts(text, spans: requestSpans, embeddedJSON: embeddedJSON)
+        }
+        let fields = object.filter { key, _ in !Self.requestMetadataKeys.contains(key) && !(key == "text" && payloadText != nil) }
+        for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
+                                                   content: .field(value, embeddedJSON: embeddedJSON && !literal)))
+        }
+        let structure = object.filter { Self.requestStructureKeys.contains($0.key) }
+        for (key, value) in structure.sorted(by: { $0.key < $1.key }) {
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
+                                                   content: .field(value, embeddedJSON: embeddedJSON)))
+        }
+        guard !drafts.isEmpty else { return nil }
+        return drafts.enumerated().map { index, draft in
+            ModelMonitorRequestSection(id: index, kind: draft.kind, title: draft.title, content: draft.content)
+        }
+    }
+
+    private static func textDrafts(_ text: String, spans: [ModelMonitorSpan]?, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
+        guard let spans else { return [ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(text))] }
+        let bytes = Array(text.utf8)
+        var drafts: [ModelMonitorRequestDraft] = []
+        var cursor = 0
+        for span in spans {
+            let label = ModelMonitorSpan.label(span.role)
+            let headerStart = span.start - (label + ":\n").utf8.count
+            if cursor < headerStart {
+                let gap = String(decoding: bytes[cursor..<headerStart], as: UTF8.self)
+                if cursor == 0 || gap != "\n\n" {
+                    drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(gap)))
+                }
+            }
+            let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
+            drafts.append(ModelMonitorRequestDraft(kind: .message(role: span.role, complete: span.complete), title: label,
+                                                   content: .message(content, role: span.role, complete: span.complete, embeddedJSON: embeddedJSON)))
+            cursor = span.end
+        }
+        if cursor < bytes.count {
+            drafts.append(ModelMonitorRequestDraft(kind: .unindexed, title: "", content: .literal(String(decoding: bytes[cursor...], as: UTF8.self))))
+        }
+        return drafts
     }
 
     private func bodyText(embeddedJSON: Bool) -> String {

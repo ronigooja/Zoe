@@ -89,6 +89,10 @@
 "Show less" = "Show less";
 "Show full payload (%d characters)" = "Show full payload (%d characters)";
 "Copy" = "Copy";
+"Expand all" = "Expand all";
+"Collapse all" = "Collapse all";
+"Unindexed text" = "Unindexed text";
+"%@ (incomplete)" = "%@ (incomplete)";
 "Copied" = "Copied";
 "Call ID %@" = "Call ID %@";
 "Effort: %@" = "Effort: %@";

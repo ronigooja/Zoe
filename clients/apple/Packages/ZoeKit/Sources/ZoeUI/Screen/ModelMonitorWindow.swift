@@ -493,6 +493,7 @@ private struct ModelMonitorEventRow: View {
     let componentLabel: String
     let kindLabel: String
     @State private var expanded = false
+    @State private var openSections: Set<Int> = []
     @State private var copied = false
     @State private var copyReset: Task<Void, Never>?
 
@@ -583,7 +584,9 @@ private struct ModelMonitorEventRow: View {
 
     @ViewBuilder private var payload: some View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
-        if let full = event.formattedPayload {
+        if let sections = event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) {
+            requestPayload(sections)
+        } else if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
             let preview = ModelMonitorPreview(whole)
@@ -600,6 +603,59 @@ private struct ModelMonitorEventRow: View {
             }
             .buttonStyle(.link)
             .font(.caption)
+        }
+    }
+
+    private func requestPayload(_ sections: [ModelMonitorRequestSection]) -> some View {
+        let allOpen = sections.allSatisfy { openSections.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(sections) { section in
+                requestSection(section)
+            }
+            HStack(spacing: 12) {
+                Button(allOpen ? uiText("Collapse all") : uiText("Expand all")) {
+                    openSections = allOpen ? [] : Set(sections.map(\.id))
+                }
+                Button(copied ? uiText("Copied") : uiText("Copy")) {
+                    if let full = event.formattedPayload { copyPayload(full) }
+                }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func requestSection(_ section: ModelMonitorRequestSection) -> some View {
+        let open = openSections.contains(section.id)
+        return VStack(alignment: .leading, spacing: 2) {
+            Button {
+                if open { openSections.remove(section.id) } else { openSections.insert(section.id) }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                    Text(requestSectionTitle(section))
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(open ? .isSelected : [])
+            if open {
+                Text(section.body)
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func requestSectionTitle(_ section: ModelMonitorRequestSection) -> String {
+        switch section.kind {
+        case let .message(_, complete):
+            complete ? section.title : uiFormat("%@ (incomplete)", section.title)
+        case .unindexed:
+            uiText("Unindexed text")
+        case .field:
+            section.title
         }
     }
 
