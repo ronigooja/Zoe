@@ -367,6 +367,7 @@ public struct ModelMonitorDiagnostics: Sendable {
         case connected, disconnected
         case sequenceJump = "sequence_jump"
         case serverGap = "server_gap"
+        case invalidEventChunks = "invalid_event_chunks"
     }
 
     public static let coalescingInterval: TimeInterval = 10
@@ -769,19 +770,19 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     }
 
     private func receiveChunk(_ frame: WireFrame, id: String) async {
-        guard let encoded = frame.data, let bytes = Data(base64Encoded: encoded) else {
+        guard let final = frame.final, let encoded = frame.data, let bytes = Data(base64Encoded: encoded), !bytes.isEmpty else {
             discardChunks(id: id)
             return
         }
         var buffer = reassembly ?? Data()
         buffer.append(bytes)
-        guard frame.final == true else {
+        guard final else {
             reassembly = buffer
             return
         }
         reassembly = nil
         guard let whole = try? JSONDecoder().decode(WireFrame.self, from: buffer), whole.channel == Self.channel,
-              whole.type != "event_chunk", whole.subscriptionID == id else {
+              whole.type == "event", whole.subscriptionID == id, whole.sequence != nil, whole.event != nil else {
             discardChunks(id: id)
             return
         }
@@ -790,7 +791,10 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
 
     private func discardChunks(id: String, marker: Bool = true) {
         reassembly = nil
-        if marker { emit(.gap) }
+        if marker {
+            diagnose(.invalidEventChunks, subscriptionID: id)
+            emit(.gap)
+        }
     }
 
     private func process(_ frame: WireFrame, id: String) async {
