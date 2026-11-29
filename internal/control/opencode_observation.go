@@ -119,30 +119,25 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 }
 
 func matchesOpenCodeText(text string, messages []modelmonitor.RequestMessage) bool {
+	return modelmonitor.RequestMessagesValid(messages) && openCodeMessageText(messages) == text
+}
+
+func openCodeMessageText(messages []modelmonitor.RequestMessage) string {
+	var body strings.Builder
 	for i, msg := range messages {
 		label := msg.Role
 		switch msg.Role {
-		case "system", "developer", "user", "assistant", "tool", "function":
 		case "tool_call":
 			label = "Tool call"
 		case "tool_result":
 			label = "Tool result"
-		default:
-			return false
 		}
 		if i > 0 {
-			var ok bool
-			if text, ok = strings.CutPrefix(text, "\n\n"); !ok {
-				return false
-			}
+			body.WriteString("\n\n")
 		}
-		var ok bool
-		if text, ok = strings.CutPrefix(text, label+":\n"); !ok {
-			return false
-		}
-		if text, ok = strings.CutPrefix(text, msg.Text); !ok || !utf8.ValidString(msg.Text) {
-			return false
-		}
+		body.WriteString(label)
+		body.WriteString(":\n")
+		body.WriteString(msg.Text)
 	}
-	return len(messages) != 0 && text == ""
+	return body.String()
 }

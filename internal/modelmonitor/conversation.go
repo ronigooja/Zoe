@@ -63,17 +63,6 @@ func openCodeSpansValid(e *Event) bool {
 	return true
 }
 
-// RequestMessagesWithinBudget checks the combined payload and structured
-// representation. Optional messages never displace the existing payload.
-func RequestMessagesWithinBudget(payloadBytes, limit int, messages []RequestMessage) bool {
-	left := limit - payloadBytes - len(`,"request_messages":`)
-	if len(messages) > left || !RequestMessagesValid(messages) {
-		return false
-	}
-	b, err := json.Marshal(messages)
-	return err == nil && len(b) <= left
-}
-
 func RequestMessagesValid(messages []RequestMessage) bool {
 	if len(messages) == 0 {
 		return false
