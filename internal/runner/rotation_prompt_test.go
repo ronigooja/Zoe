@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -69,8 +68,8 @@ func assertRotationSpec(t *testing.T, f *runtimeFake) string {
 	if len(f.createdSpecs) != 2 {
 		t.Fatalf("created specs=%d, want 2", len(f.createdSpecs))
 	}
-	if f.createdSpecs[0].Agent != f.createdSpecs[1].Agent || f.createdSpecs[0].Model != f.createdSpecs[1].Model || !reflect.DeepEqual(f.createdSpecs[0].Permissions, f.createdSpecs[1].Permissions) {
-		t.Fatalf("replacement spec changed identity or permissions: %+v", f.createdSpecs)
+	if f.createdSpecs[0].Agent != f.createdSpecs[1].Agent || f.createdSpecs[0].Model != f.createdSpecs[1].Model {
+		t.Fatalf("replacement spec changed agent or model: %+v", f.createdSpecs)
 	}
 	return f.createdSpecs[1].Prompt
 }

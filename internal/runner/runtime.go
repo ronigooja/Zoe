@@ -31,12 +31,11 @@ func RuntimeIdentity(runID, attempt, fence string) (string, map[string]string, e
 func sanitizeRuntimePart(s string) string { return s }
 
 type RuntimeSpec struct {
-	RunID, AttemptID, Fence                                                string
-	Model, Prompt, Workspace                                               string
-	ClientRequestID, ProjectID, Harness, DisplayName, ApprovalMode, Effort string
-	Agent                                                                  string
-	ModelRouteID                                                           string
-	Permissions                                                            []contracts.PermissionRule
+	RunID, AttemptID, Fence                                  string
+	Model, Prompt, Workspace                                 string
+	ClientRequestID, ProjectID, Harness, DisplayName, Effort string
+	Agent                                                    string
+	ModelRouteID                                             string
 }
 type RuntimeBinding struct{ SessionID string }
 type RuntimeCreateRejectedError struct{ Code string }
@@ -103,15 +102,11 @@ func (r OpenCodeRuntime) Create(ctx context.Context, s RuntimeSpec) (RuntimeBind
 			return RuntimeBinding{}, err
 		}
 	}
-	permissions := make([]map[string]string, len(s.Permissions))
-	for i, rule := range s.Permissions {
-		permissions[i] = map[string]string{"action": rule.Action, "resource": rule.Resource, "effect": rule.Effect}
-	}
 	providerID, modelID, _ := strings.Cut(s.Model, "/")
 	if providerID == "" {
 		providerID, modelID = s.ModelRouteID, s.Model
 	}
-	session, err := c.CreateSession(ctx, "zoe-run-"+s.RunID, opencode.SessionOptions{Agent: s.Agent, Model: map[string]string{"id": modelID, "providerID": providerID}, Directory: dir, Permissions: permissions})
+	session, err := c.CreateSession(ctx, "zoe-run-"+s.RunID, opencode.SessionOptions{Agent: s.Agent, Model: map[string]string{"id": modelID, "providerID": providerID}, Directory: dir})
 	if err != nil {
 		var httpErr *opencode.HTTPError
 		if errors.As(err, &httpErr) && httpErr.Status >= 400 && httpErr.Status < 500 {

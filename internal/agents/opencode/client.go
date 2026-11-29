@@ -176,32 +176,24 @@ func New(cfg Config) (*Client, error) {
 	return &Client{base: u, username: cfg.Username, password: cfg.Password, client: hc}, nil
 }
 
-func (c *Client) CreateSession(ctx context.Context, title string, options ...any) (Session, error) {
+func (c *Client) CreateSession(ctx context.Context, title string, options ...SessionOptions) (Session, error) {
 	var out struct {
 		Data Session `json:"data"`
 	}
 	body := map[string]any{"title": title}
 	if len(options) > 0 {
-		if o, ok := options[0].(SessionOptions); ok {
-			if o.Agent != "" {
-				body["agent"] = o.Agent
-			}
-			if len(o.Model) > 0 {
-				body["model"] = o.Model
-			}
-			if o.Directory != "" {
-				body["location"] = map[string]string{"directory": o.Directory}
-			}
-			if o.Permissions != nil {
-				body["permissions"] = o.Permissions
-			}
-		} else if directory, ok := options[0].(string); ok && directory != "" {
-			body["location"] = map[string]string{"directory": directory}
-			if len(options) > 1 {
-				if permissions, ok := options[1].([]map[string]string); ok {
-					body["permissions"] = permissions
-				}
-			}
+		o := options[0]
+		if o.Agent != "" {
+			body["agent"] = o.Agent
+		}
+		if len(o.Model) > 0 {
+			body["model"] = o.Model
+		}
+		if o.Directory != "" {
+			body["location"] = map[string]string{"directory": o.Directory}
+		}
+		if o.Permissions != nil {
+			body["permissions"] = o.Permissions
 		}
 	}
 	b, _ := json.Marshal(body)

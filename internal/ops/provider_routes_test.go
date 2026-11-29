@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-const oldProviderRoutes = `{"worker":{"profile_id":"worker","runtime_route_id":"opencode","model_route_id":"default","isolation_policy":"opencode-workspace-write-v1","harness":"opencode","model":"cliproxyapi/gpt-6.1-sol","effort":"high","approval_mode":"accept-edits","future":{"limit":9007199254740993}},"custom-route":{"profile_id":"custom-route","runtime_route_id":"custom-runtime","model_route_id":"custom-model","isolation_policy":"custom-policy","harness":"opencode","model":"other/old","approval_mode":"custom","unknown":[true,"kept"]}}`
+const oldProviderRoutes = `{"worker":{"profile_id":"worker","runtime_route_id":"opencode","model_route_id":"default","isolation_policy":"opencode-workspace-write-v1","harness":"opencode","model":"cliproxyapi/gpt-6.1-sol","effort":"high","future":{"limit":9007199254740993}},"custom-route":{"profile_id":"custom-route","runtime_route_id":"custom-runtime","model_route_id":"custom-model","isolation_policy":"custom-policy","harness":"opencode","model":"other/old","unknown":[true,"kept"]}}`
 
 func TestConfigureProviderModelChangeRewritesAllRoutesPreservingFields(t *testing.T) {
 	for _, quote := range []string{"raw", "double", "single"} {

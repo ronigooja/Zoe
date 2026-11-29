@@ -46,7 +46,7 @@ func TestStoppedAnswerNewClaimPromptReceipt(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	stamp := now.Format(time.RFC3339Nano)
-	server, err := NewServer(store, Config{Profiles: map[string]RuntimeProfile{"worker": {ID: "worker", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", Role: "worker", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy, PermissionTier: "read_only_research"}}, DefaultProfileID: "worker"})
+	server, err := NewServer(store, Config{Profiles: map[string]RuntimeProfile{"worker": {ID: "worker", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", Role: "worker", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy}}, DefaultProfileID: "worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestClaimBudgetUsesConfiguredRunLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile := RuntimeProfile{ID: "worker", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", Role: "worker", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy, PermissionTier: "read_only_research"}
+	profile := RuntimeProfile{ID: "worker", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", Role: "worker", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy}
 	server, err := NewServer(store, Config{Limits: loaded, DefaultProfileID: "worker", Profiles: map[string]RuntimeProfile{"worker": profile}})
 	if err != nil {
 		t.Fatal(err)

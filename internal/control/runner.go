@@ -16,7 +16,6 @@ import (
 
 	"github.com/ronigooja/Zoe/contracts"
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
-	"github.com/ronigooja/Zoe/internal/profiles"
 )
 
 func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
@@ -199,12 +198,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 	if chosen.parent != "" {
 		capabilityIDs = intersectStrings(capabilityIDs, pregrant)
 	}
-	rules, impact, err := profiles.EffectivePermissionSet(profiles.Profile{ID: profile.ID, PermissionTier: profile.PermissionTier}, profile.Scopes, nil, s.cfg.Limits)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	authorization := contracts.JobAuthorization{CapabilityIDs: append([]string{}, capabilityIDs...), Scopes: append([]string{}, profile.Scopes...), PermissionTier: profile.PermissionTier, PermissionRules: rules, ImpactLevel: impact}
+	authorization := contracts.JobAuthorization{CapabilityIDs: append([]string{}, capabilityIDs...), Scopes: append([]string{}, profile.Scopes...)}
 	authorizationJSON, err := json.Marshal(authorization)
 	if err != nil {
 		writeError(w, err)
@@ -224,7 +218,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	claim := contracts.JobClaim{RunID: runID, TaskID: chosen.id, AttemptID: attemptID, TaskVersion: newVersion, Goal: chosen.goal, ProfileID: profile.ID, Harness: chosen.harness, RuntimeRouteID: profile.RuntimeRouteID, ModelRouteID: profile.ModelRouteID, IsolationPolicy: profile.IsolationPolicy, Role: profile.Role, Agent: profile.Agent, PermissionTier: profile.PermissionTier, PermissionRules: rules, ImpactLevel: impact, Authorization: authorization, Fence: fence, LineageRootTaskID: chosen.root, LineageParentTaskID: chosen.parent, LineageDepth: chosen.depth, PregrantCapabilityIDs: append([]string{}, pregrant...), Budget: budget}
+	claim := contracts.JobClaim{RunID: runID, TaskID: chosen.id, AttemptID: attemptID, TaskVersion: newVersion, Goal: chosen.goal, ProfileID: profile.ID, Harness: chosen.harness, RuntimeRouteID: profile.RuntimeRouteID, ModelRouteID: profile.ModelRouteID, IsolationPolicy: profile.IsolationPolicy, Role: profile.Role, Agent: profile.Agent, Authorization: authorization, Fence: fence, LineageRootTaskID: chosen.root, LineageParentTaskID: chosen.parent, LineageDepth: chosen.depth, PregrantCapabilityIDs: append([]string{}, pregrant...), Budget: budget}
 	if err = addTaskDisplayInstruction(r.Context(), tx, &claim, s.cfg.TaskUIDisplayInstruction); err != nil {
 		writeError(w, err)
 		return
@@ -408,7 +402,6 @@ func loadClaim(ctx context.Context, tx *sql.Tx, runID string, cfg Config) (contr
 	if err := json.Unmarshal(authJSON, &c.Authorization); err != nil {
 		return c, fmt.Errorf("decode persisted run authorization: %w", err)
 	}
-	c.PermissionTier, c.PermissionRules, c.ImpactLevel = c.Authorization.PermissionTier, c.Authorization.PermissionRules, c.Authorization.ImpactLevel
 	if profile, ok := cfg.Profiles[c.ProfileID]; ok {
 		c.Agent = profile.Agent
 	}
@@ -509,7 +502,6 @@ func (s *Server) handleCurrentClaims(w http.ResponseWriter, r *http.Request) {
 			writeError(w, apiError(500, "internal", "persisted run authorization is invalid", nil))
 			return
 		}
-		claim.PermissionTier, claim.PermissionRules, claim.ImpactLevel = claim.Authorization.PermissionTier, claim.Authorization.PermissionRules, claim.Authorization.ImpactLevel
 		if profile, ok := s.cfg.Profiles[claim.ProfileID]; ok {
 			claim.Agent = profile.Agent
 		}

@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestRenderedOpenCodeConfigHasProfilesAndWorkerFullPermissions(t *testing.T) {
+func TestRenderedOpenCodeConfigInheritsPermissionsExceptForRotationSummary(t *testing.T) {
 	d := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(d, "system"), 0700); err != nil {
 		t.Fatal(err)
@@ -37,8 +37,14 @@ func TestRenderedOpenCodeConfigHasProfilesAndWorkerFullPermissions(t *testing.T)
 	}
 	agents := cfg["agents"].(map[string]any)
 	for _, id := range []string{"zoe-worker", "zoe-steward", "zoe-super"} {
-		if agents[id].(map[string]any)["system"] == "" {
-			t.Fatal(id)
+		agent := agents[id].(map[string]any)
+		if system, ok := agent["system"].(string); !ok || system == "" || agent["model"] != "provider/model" {
+			t.Fatalf("agent %s: %v", id, agent)
+		}
+		for _, key := range []string{"permission", "permissions"} {
+			if _, exists := agent[key]; exists {
+				t.Fatalf("agent %s must omit %s: %v", id, key, agent)
+			}
 		}
 	}
 	summary := agents["zoe-rotation-summary"].(map[string]any)
@@ -56,27 +62,10 @@ func TestRenderedOpenCodeConfigHasProfilesAndWorkerFullPermissions(t *testing.T)
 	if !ok || rule["action"] != "*" || rule["resource"] != "*" || rule["effect"] != "deny" {
 		t.Fatalf("rotation summarizer permissions=%v", permissions)
 	}
-	for _, id := range []string{"zoe-worker", "zoe-super"} {
-		if _, exists := agents[id].(map[string]any)["permissions"]; exists {
-			t.Fatalf("%s unexpectedly has config permissions", id)
+	for _, key := range []string{"permission", "permissions"} {
+		if _, exists := cfg[key]; exists {
+			t.Fatalf("OpenCode config must omit global %s: %v", key, cfg[key])
 		}
-	}
-	worker := agents["zoe-steward"].(map[string]any)
-	got, err := json.Marshal(worker["permissions"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	const snapshot = `[{"action":"*","resource":"*","effect":"deny"},{"action":"edit","resource":"*","effect":"allow"},{"action":"shell","resource":"*","effect":"allow"},{"action":"bash","resource":"*","effect":"allow"},{"action":"webfetch","resource":"*","effect":"allow"},{"action":"external_directory","resource":"*","effect":"allow"},{"action":"mcp*","resource":"*","effect":"allow"},{"action":"*","resource":"*","effect":"allow"}]`
-	var expected any
-	if err := json.Unmarshal([]byte(snapshot), &expected); err != nil {
-		t.Fatal(err)
-	}
-	want, _ := json.Marshal(expected)
-	if string(got) != string(want) {
-		t.Fatalf("Worker permission JSON snapshot mismatch: got %s want %s", got, want)
-	}
-	if _, exists := cfg["permissions"]; exists {
-		t.Fatalf("global permissions must be absent: %v", cfg["permissions"])
 	}
 }
 
@@ -151,7 +140,7 @@ func TestScraplingSettingsPrecedenceAndValidation(t *testing.T) {
 	}
 }
 
-func TestDeploymentResidentWorkerTierAndOtherProfilesPreserved(t *testing.T) {
+func TestDeploymentProfilesOmitToolPolicyAndPreserveRuntimeBoundaries(t *testing.T) {
 	root, data := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "zoe-runner.env"), []byte("ZOE_OPENCODE_MODEL=provider/model\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -167,20 +156,40 @@ func TestDeploymentResidentWorkerTierAndOtherProfilesPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var configured map[string]struct {
-		ID             string `json:"id"`
-		PermissionTier string `json:"permission_tier"`
-	}
+	var configured map[string]map[string]any
 	if err := json.Unmarshal([]byte(values["ZOE_RUNTIME_PROFILES"]), &configured); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"worker", "zoe-worker", "zoe-super", "zoe-steward"} {
-		want := "external_paths"
-		if id == "zoe-steward" {
-			want = "full"
+		agent, role := id, "worker"
+		if id == "worker" {
+			agent = "zoe-worker"
+		} else if id == "zoe-super" {
+			role = "super"
 		}
-		if configured[id].ID != id || configured[id].PermissionTier != want {
-			t.Errorf("deployment profile %s = %+v, want tier %s", id, configured[id], want)
+		want := map[string]any{
+			"id": id, "harness": "opencode", "runtime_route_id": "opencode", "model_route_id": "default",
+			"role": role, "agent": agent, "isolation_policy": "opencode-workspace-write-v1",
+			"capability_ids": []any{"workspace.read", "workspace.write", "external.read"}, "scopes": []any{"workspace"},
+		}
+		for key, value := range want {
+			if !reflect.DeepEqual(configured[id][key], value) {
+				t.Errorf("deployment profile %s %s = %v, want %v", id, key, configured[id][key], value)
+			}
+		}
+		for _, key := range []string{"permission_tier", "permission_rules"} {
+			if _, exists := configured[id][key]; exists {
+				t.Errorf("deployment profile %s includes %s", id, key)
+			}
+		}
+	}
+	var routes map[string]map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(readEnvValue(filepath.Join(root, "zoe-runner.env"), "ZOE_RUNNER_ROUTES")), &routes); err != nil {
+		t.Fatal(err)
+	}
+	for id, route := range routes {
+		if _, exists := route["approval_mode"]; exists {
+			t.Errorf("deployment route %s includes approval_mode", id)
 		}
 	}
 }

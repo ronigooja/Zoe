@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/ronigooja/Zoe/contracts"
-	profilepolicy "github.com/ronigooja/Zoe/internal/profiles"
 	"github.com/ronigooja/Zoe/internal/storage"
 )
 
@@ -47,7 +46,6 @@ type RuntimeProfile struct {
 	Scopes          []string    `json:"scopes"`
 	ChildPolicy     ChildPolicy `json:"child_policy,omitempty"`
 	Agent           string      `json:"agent,omitempty"`
-	PermissionTier  string      `json:"permission_tier,omitempty"`
 }
 
 // ChildPolicy is a profile's bounded authority to request descendants. A task
@@ -276,9 +274,6 @@ func NewServer(store *storage.Store, cfg Config) (*Server, error) {
 		if profile.Agent == "" {
 			profile.Agent = "zoe-" + profile.Role
 		}
-		if profile.PermissionTier == "" {
-			profile.PermissionTier = "workspace_read_write"
-		}
 		profile.CapabilityIDs = append([]string(nil), profile.CapabilityIDs...)
 		profile.Scopes = append([]string(nil), profile.Scopes...)
 		profile.ChildPolicy.AllowedProfileIDs = append([]string(nil), profile.ChildPolicy.AllowedProfileIDs...)
@@ -310,15 +305,6 @@ func NewServer(store *storage.Store, cfg Config) (*Server, error) {
 		}
 	}
 	for id, profile := range cfg.Profiles {
-		if err := profilepolicy.ValidateProfileTier(id, profile.PermissionTier); err != nil {
-			return nil, fmt.Errorf("runtime profile %q: %w", id, err)
-		}
-		if profile.Agent == "zoe-steward" && id != "zoe-steward" {
-			return nil, fmt.Errorf("runtime profile %q cannot select the full-permission resident Worker agent", id)
-		}
-		if profile.PermissionTier == profilepolicy.TierFull && (profile.Agent != "zoe-steward" || profile.Role != "worker") {
-			return nil, fmt.Errorf("runtime profile %q full tier requires resident Worker identity", id)
-		}
 		if profile.Harness != "opencode" {
 			return nil, fmt.Errorf("runtime profile %q selects unsupported harness %q", id, profile.Harness)
 		}

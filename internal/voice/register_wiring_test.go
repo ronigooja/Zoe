@@ -28,7 +28,7 @@ func registerDisabledHTTPServer(t *testing.T, cfg Config) (*httptest.Server, *st
 	if err := control.RegisterInstanceMaintenanceMigration(store); err != nil {
 		t.Fatal(err)
 	}
-	server, err := control.NewServer(store, control.Config{Profiles: map[string]control.RuntimeProfile{"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "steward", IsolationPolicy: "opencode-workspace-write-v1", PermissionTier: "read_only_research"}}, DefaultProfileID: "zoe-steward"})
+	server, err := control.NewServer(store, control.Config{Profiles: map[string]control.RuntimeProfile{"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "steward", IsolationPolicy: "opencode-workspace-write-v1"}}, DefaultProfileID: "zoe-steward"})
 	if err != nil {
 		t.Fatal(err)
 	}

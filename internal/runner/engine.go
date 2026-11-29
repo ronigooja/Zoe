@@ -15,7 +15,6 @@ import (
 	"github.com/ronigooja/Zoe/contracts"
 	"github.com/ronigooja/Zoe/internal/agents/opencode"
 	"github.com/ronigooja/Zoe/internal/logging"
-	"github.com/ronigooja/Zoe/internal/profiles"
 )
 
 var ErrNoClaim = errors.New("no runner claim available")
@@ -64,7 +63,6 @@ type Route struct {
 	Harness         string `json:"harness"`
 	Model           string `json:"model"`
 	Effort          string `json:"effort,omitempty"`
-	ApprovalMode    string `json:"approval_mode"`
 }
 type Engine struct {
 	Limits                       limits.Set
@@ -109,7 +107,7 @@ func (e *Engine) Reconcile(ctx context.Context, claim contracts.JobClaim) error 
 }
 
 func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovered bool) (err error) {
-	if err := validateClaim(claim, e.Limits); err != nil {
+	if err := validateClaim(claim); err != nil {
 		return err
 	}
 	if e.Runtime == nil || e.Journal == nil {
@@ -200,7 +198,7 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 		prompt = buildResumePrompt(claim.Goal, claim.ResumeQuestion, claim.ResumeAnswer, claim.Instructions)
 		prompt += structuredContext(claim.Entries, claim.PriorContexts)
 	}
-	spec := RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: fmt.Sprint(claim.Fence), Model: route.Model, ModelRouteID: claim.ModelRouteID, Agent: claim.Agent, Permissions: claim.PermissionRules, Prompt: prompt}
+	spec := RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: fmt.Sprint(claim.Fence), Model: route.Model, ModelRouteID: claim.ModelRouteID, Agent: claim.Agent, Prompt: prompt}
 	entry, err = e.Journal.SaveClaim(ctx, claim, spec, "claimed")
 	if err != nil {
 		return err
@@ -1259,27 +1257,12 @@ func (e *Engine) interval() time.Duration {
 	}
 	return time.Second
 }
-func validateClaim(c contracts.JobClaim, sets ...limits.Set) error {
-	if c.RunID == "" || c.TaskID == "" || c.AttemptID == "" || c.Fence == 0 || c.ProfileID == "" || c.RuntimeRouteID == "" || c.ModelRouteID == "" || c.IsolationPolicy == "" {
+func validateClaim(c contracts.JobClaim) error {
+	if c.RunID == "" || c.TaskID == "" || c.AttemptID == "" || c.Fence == 0 || c.ProfileID == "" || c.RuntimeRouteID == "" || c.ModelRouteID == "" || c.IsolationPolicy == "" || c.Agent == "" {
 		return errors.New("runner claim is missing required identity")
 	}
 	if c.Harness != "opencode" {
 		return errors.New("runner claim selects unsupported runtime")
-	}
-	if c.Agent == "" || c.PermissionTier == "" {
-		return errors.New("runner claim is missing profile permissions")
-	}
-	if err := profiles.ValidateProfileTier(c.ProfileID, c.PermissionTier); err != nil {
-		return err
-	}
-	if c.Agent == "zoe-steward" && c.ProfileID != "zoe-steward" {
-		return errors.New("profile cannot select the full-permission resident Worker agent")
-	}
-	if c.PermissionTier == profiles.TierFull && (c.Agent != "zoe-steward" || c.Role != "worker") {
-		return errors.New("full tier requires resident Worker identity")
-	}
-	if err := profiles.ValidateRuleset(c.PermissionRules, c.PermissionTier, sets...); err != nil {
-		return fmt.Errorf("invalid runner claim permissions: %w", err)
 	}
 	return nil
 }

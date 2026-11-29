@@ -518,7 +518,6 @@ env['ZOE_RUNTIME_PROFILES'] = json.dumps({name: {
     'id': name, 'harness': 'opencode', 'runtime_route_id': 'opencode',
     'model_route_id': 'default', 'role': 'super' if name == 'zoe-super' else 'worker',
     'agent': 'zoe-worker' if name == 'worker' else name,
-    'permission_tier': 'full' if name == 'zoe-steward' else 'external_paths',
     'isolation_policy': 'opencode-workspace-write-v1',
     'capability_ids': ['workspace.read', 'workspace.write', 'external.read'],
     'scopes': ['workspace'],

@@ -1039,16 +1039,16 @@ func readEnvValue(path, wanted string) string {
 
 func defaultProfileValues(model string) (string, string, error) {
 	profiles := map[string]control.RuntimeProfile{
-		"worker":      {ID: "worker", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-worker", PermissionTier: "external_paths", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
-		"zoe-worker":  {ID: "zoe-worker", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-worker", PermissionTier: "external_paths", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
-		"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-steward", PermissionTier: "full", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
-		"zoe-super":   {ID: "zoe-super", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "super", Agent: "zoe-super", PermissionTier: "external_paths", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
+		"worker":      {ID: "worker", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-worker", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
+		"zoe-worker":  {ID: "zoe-worker", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-worker", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
+		"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "worker", Agent: "zoe-steward", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
+		"zoe-super":   {ID: "zoe-super", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "super", Agent: "zoe-super", IsolationPolicy: "opencode-workspace-write-v1", CapabilityIDs: []string{"workspace.read", "workspace.write", "external.read"}, Scopes: []string{"workspace"}},
 	}
 	routes := map[string]runner.Route{
-		"worker":      {ProfileID: "worker", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model, ApprovalMode: "accept-edits"},
-		"zoe-worker":  {ProfileID: "zoe-worker", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model, ApprovalMode: "accept-edits"},
-		"zoe-steward": {ProfileID: "zoe-steward", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model, ApprovalMode: "accept-edits"},
-		"zoe-super":   {ProfileID: "zoe-super", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model, ApprovalMode: "accept-edits"},
+		"worker":      {ProfileID: "worker", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model},
+		"zoe-worker":  {ProfileID: "zoe-worker", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model},
+		"zoe-steward": {ProfileID: "zoe-steward", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model},
+		"zoe-super":   {ProfileID: "zoe-super", RuntimeRouteID: "opencode", ModelRouteID: "default", IsolationPolicy: "opencode-workspace-write-v1", Harness: "opencode", Model: model},
 	}
 	if err := validateDefaultValues(profiles, routes); err != nil {
 		return "", "", err

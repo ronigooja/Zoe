@@ -191,7 +191,7 @@ func handoffHTTPServerWithScopes(t *testing.T, voiceCfg Config, scopes []string)
 	// before the authenticated server starts serving the production route.
 	key := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	server, err := control.NewServer(store, control.Config{Profiles: map[string]control.RuntimeProfile{
-		"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "steward", IsolationPolicy: "opencode-workspace-write-v1", PermissionTier: "read_only_research"},
+		"zoe-steward": {ID: "zoe-steward", Harness: "opencode", RuntimeRouteID: "opencode", ModelRouteID: "default", Role: "steward", IsolationPolicy: "opencode-workspace-write-v1"},
 	}, DefaultProfileID: "zoe-steward", InstanceScopes: scopes})
 	if err != nil {
 		t.Fatal(err)

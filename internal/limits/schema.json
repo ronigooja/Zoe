@@ -52,7 +52,6 @@
   "memory_write_max_operations": [8, 1, 64],
   "memory_recent_rows": [10, 1, 1000],
   "prompt_file_max_bytes": [16000, 1, 1048576],
-  "profile_max_external_directories": [8, 1, 32],
   "max_concurrent_runs": [12, 1, 64],
   "run_max_tool_steps": [128, 1, 10000],
   "run_max_model_calls": [32, 1, 10000],

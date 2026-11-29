@@ -65,6 +65,23 @@ func TestCurrentClaimRecoveryDoesNotDeadlockOrChangeSnapshot(t *testing.T) {
 	if claim.IsolationPolicy != "opencode-workspace-write-v1" || claim.Harness != "opencode" || claim.TaskVersion != 2 {
 		t.Fatalf("claim missing server profile or initial task snapshot: %+v", claim)
 	}
+	assertClaimOmitsToolPolicy(t, claimedBody)
+	var authorizationJSON string
+	if err = store.DB().QueryRow(`SELECT authorization_json FROM runs WHERE id=?`, claim.RunID).Scan(&authorizationJSON); err != nil {
+		t.Fatal(err)
+	}
+	var authorization map[string]json.RawMessage
+	if err = json.Unmarshal([]byte(authorizationJSON), &authorization); err != nil || len(authorization) != 2 || authorization["capability_ids"] == nil || authorization["scopes"] == nil {
+		t.Fatalf("persisted authorization = %s (%v)", authorizationJSON, err)
+	}
+	if _, err = store.DB().Exec(`UPDATE runs SET authorization_json=? WHERE id=?`, `{"capability_ids":["task.read"],"scopes":["task:read"],"permission_tier":"full","permission_rules":[{"action":"*","resource":"*","effect":"allow"}],"impact_level":"high"}`, claim.RunID); err != nil {
+		t.Fatal(err)
+	}
+	retryStatus, retryBody, err := request(http.MethodPost, "/runner/v1/claims", runnerToken)
+	if err != nil || retryStatus != http.StatusOK {
+		t.Fatalf("claim retry status=%d err=%v", retryStatus, err)
+	}
+	assertClaimOmitsToolPolicy(t, retryBody)
 	if _, err = store.DB().Exec(`UPDATE tasks SET title='changed',goal='changed',version=version+1 WHERE id=?`, claim.TaskID); err != nil {
 		t.Fatal(err)
 	}
@@ -76,12 +93,38 @@ func TestCurrentClaimRecoveryDoesNotDeadlockOrChangeSnapshot(t *testing.T) {
 	if recoveredStatus != http.StatusOK {
 		t.Fatalf("recovery status=%d", recoveredStatus)
 	}
+	var recoveredWire struct {
+		Claims []json.RawMessage `json:"claims"`
+	}
+	if err = json.Unmarshal(recoveredBody, &recoveredWire); err != nil || len(recoveredWire.Claims) != 1 {
+		t.Fatalf("recovery wire = %s (%v)", recoveredBody, err)
+	}
+	assertClaimOmitsToolPolicy(t, recoveredWire.Claims[0])
 	var recovery contracts.ClaimRecovery
 	if err = json.Unmarshal(recoveredBody, &recovery); err != nil {
 		t.Fatal(err)
 	}
 	if len(recovery.Claims) != 1 || recovery.Claims[0].TaskVersion != claim.TaskVersion || recovery.Claims[0].Goal != "original goal" || len(recovery.Claims[0].Authorization.Scopes) != 1 || recovery.Claims[0].Authorization.Scopes[0] != "task:read" || recovery.Claims[0].RuntimeRouteID != "native" || recovery.Claims[0].IsolationPolicy != "opencode-workspace-write-v1" || recovery.Claims[0].Harness != "opencode" {
 		t.Fatalf("recovery did not return immutable claim: %+v", recovery)
+	}
+}
+
+func assertClaimOmitsToolPolicy(t *testing.T, raw []byte) {
+	t.Helper()
+	var claim, authorization map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(claim["authorization"], &authorization); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"permission_tier", "permission_rules", "impact_level"} {
+		if _, ok := claim[key]; ok {
+			t.Errorf("claim includes %s", key)
+		}
+		if _, ok := authorization[key]; ok {
+			t.Errorf("claim authorization includes %s", key)
+		}
 	}
 }
 

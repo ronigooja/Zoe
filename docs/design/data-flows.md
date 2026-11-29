@@ -31,6 +31,10 @@ Removal requires a fresh Zoe instance, with no migration of old Zoe state and
 no compatibility with older Zoe clients or runners. The gateway wire contract
 and gateway database are unchanged.
 
+## Worker tool permissions
+
+Worker sessions inherit [OpenCode's default tool permissions](https://opencode.ai/docs/permissions/#defaults). Zoe supplies no tool permission overrides or tiers and does not replay legacy rule snapshots. This does not change runner isolation, device authorization, or the tool-free rotation summary session.
+
 ## Main flow
 
 ```text

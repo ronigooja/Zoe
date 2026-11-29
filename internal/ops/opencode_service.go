@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ronigooja/Zoe/internal/profiles"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,15 +93,17 @@ func renderOpenCodeConfig(o LifecycleOptions) error {
 		}
 		providers[provider] = map[string]any{"name": provider, "env": []string{"ZOE_PROVIDER_KEY"}, "package": "@opencode/ai/providers/openai-compatible", "settings": map[string]string{"baseURL": baseURL, "apiKey": "{env:ZOE_PROVIDER_KEY}"}, "models": models}
 	}
-	agents := map[string]any{}
-	for _, p := range profiles.Definitions {
-		agent := map[string]any{"system": p.SystemPrompt, "model": model}
-		if p.PermissionTier == profiles.TierFull {
-			agent["permissions"] = profiles.FullPermissionRules()
-		}
-		agents[p.ID] = agent
+	// Worker agents inherit OpenCode's tool permissions. Only the independent
+	// rotation summarizer is restricted to a no-tool session.
+	agents := map[string]any{
+		"zoe-worker":  map[string]any{"model": model, "system": "Act as Zoe's Worker. Complete the assigned task using tools and subagents as needed and report evidence."},
+		"zoe-steward": map[string]any{"model": model, "system": "Act as Zoe's Worker. Execute the assigned task using tools and subagents as needed; report evidence."},
+		"zoe-super":   map[string]any{"model": model, "system": "Act as Zoe's Super planner. Decompose complex goals and coordinate bounded work."},
+		"zoe-rotation-summary": map[string]any{
+			"model": model, "permissions": []map[string]string{{"action": "*", "resource": "*", "effect": "deny"}},
+			"system": "Summarize the provided session content in plain text. Do not use tools.",
+		},
 	}
-	agents["zoe-rotation-summary"] = map[string]any{"model": model, "permissions": []map[string]string{{"action": "*", "resource": "*", "effect": "deny"}}, "system": "Summarize the provided session content in plain text. Do not use tools."}
 	scrapling, err := ParseScraplingSettings(v)
 	if err != nil {
 		return err
@@ -119,8 +120,6 @@ func renderOpenCodeConfig(o LifecycleOptions) error {
 	if enabled {
 		mcp["scrapling"] = entry
 	}
-	// Do not configure a global deny: OpenCode's configured deny is authoritative
-	// and cannot be overridden by the per-session rules carried by a claim.
 	config := map[string]any{"$schema": "https://opencode.ai/config.json", "model": model, "update": "disable", "providers": providers, "agents": agents, "mcp": map[string]any{"servers": mcp}}
 	b, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {

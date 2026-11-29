@@ -159,7 +159,7 @@ func TestWriteEnvSelfHealsProfileValuesButPreservesValidCustomValues(t *testing.
 		t.Fatal(err)
 	}
 	customProfiles := `{"custom":{"id":"custom","harness":"opencode","runtime_route_id":"custom-runtime","model_route_id":"custom-model","role":"worker","isolation_policy":"opencode-workspace-write-v1","capability_ids":[],"scopes":[]}}`
-	customRoutes := `{"custom":{"profile_id":"custom","runtime_route_id":"custom-runtime","model_route_id":"custom-model","isolation_policy":"opencode-workspace-write-v1","harness":"opencode","model":"custom/model","approval_mode":"accept-edits"}}`
+	customRoutes := `{"custom":{"profile_id":"custom","runtime_route_id":"custom-runtime","model_route_id":"custom-model","isolation_policy":"opencode-workspace-write-v1","harness":"opencode","model":"custom/model"}}`
 	values := map[string]string{"ZOE_RUNTIME_PROFILES": profiles, "ZOE_DEFAULT_PROFILE_ID": "worker", "ZOE_RUNNER_ROUTES": routes}
 	if err := os.WriteFile(path, []byte("# keep\nZOE_RUNTIME_PROFILES="+customProfiles+"\nZOE_DEFAULT_PROFILE_ID=custom\nZOE_RUNNER_ROUTES="+customRoutes+"\nUNKNOWN=kept\n"), 0600); err != nil {
 		t.Fatal(err)

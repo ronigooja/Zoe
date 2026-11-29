@@ -177,14 +177,17 @@ func (c *controlFake) Observe(_ context.Context, _ string, o contracts.RunnerObs
 	return nil
 }
 func testClaim() contracts.JobClaim {
-	return contracts.JobClaim{RunID: "run", TaskID: "task", AttemptID: "attempt", ProfileID: "profile", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", IsolationPolicy: OpenCodeWorkspaceWritePolicy, Role: "worker", Agent: "zoe-worker", PermissionTier: "workspace_read_write", PermissionRules: []contracts.PermissionRule{{Action: "*", Resource: "*", Effect: "deny"}, {Action: "read", Resource: "*", Effect: "allow"}}, Fence: 1, Budget: contracts.RunBudgetSnapshot{MaxToolSteps: 1}}
+	return contracts.JobClaim{RunID: "run", TaskID: "task", AttemptID: "attempt", ProfileID: "profile", Harness: "opencode", RuntimeRouteID: "runtime", ModelRouteID: "model", IsolationPolicy: OpenCodeWorkspaceWritePolicy, Role: "worker", Agent: "zoe-worker", Fence: 1, Budget: contracts.RunBudgetSnapshot{MaxToolSteps: 1}}
 }
 
-func TestValidateClaimFailsClosedWithoutPermissionRuleset(t *testing.T) {
+func TestValidateClaimRequiresAgent(t *testing.T) {
 	c := testClaim()
-	c.PermissionRules = nil
+	if err := validateClaim(c); err != nil {
+		t.Fatalf("valid claim rejected: %v", err)
+	}
+	c.Agent = ""
 	if err := validateClaim(c); err == nil {
-		t.Fatal("claim without ruleset was accepted")
+		t.Fatal("claim without an agent was accepted")
 	}
 }
 
@@ -279,7 +282,7 @@ func TestReseededWorkerBindingDoesNotClaimFreshConversation(t *testing.T) {
 			claim := testClaim()
 			j := openTestJournal(t)
 			if mode == "existing-journal" {
-				if _, err := j.SaveClaim(ctx, claim, RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: "1", Model: "model", ModelRouteID: claim.ModelRouteID, Agent: claim.Agent, Permissions: claim.PermissionRules, Prompt: buildPrompt(claim)}, "claimed"); err != nil {
+				if _, err := j.SaveClaim(ctx, claim, RuntimeSpec{RunID: claim.RunID, AttemptID: claim.AttemptID, Fence: "1", Model: "model", ModelRouteID: claim.ModelRouteID, Agent: claim.Agent, Prompt: buildPrompt(claim)}, "claimed"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -604,7 +607,7 @@ func TestContextUsageRotatesWithSameRuntimeSpecAndCompletes(t *testing.T) {
 	if f.creates != 2 || f.terminates != 2 {
 		t.Fatalf("creates=%d terminates=%d", f.creates, f.terminates)
 	}
-	if len(f.createdSpecs) != 2 || f.createdSpecs[0].Agent != f.createdSpecs[1].Agent || f.createdSpecs[0].Model != f.createdSpecs[1].Model || f.createdSpecs[0].Workspace != f.createdSpecs[1].Workspace || f.createdSpecs[0].RunID != f.createdSpecs[1].RunID || f.createdSpecs[0].AttemptID != f.createdSpecs[1].AttemptID || f.createdSpecs[0].Fence != f.createdSpecs[1].Fence || !reflect.DeepEqual(f.createdSpecs[0].Permissions, f.createdSpecs[1].Permissions) {
+	if len(f.createdSpecs) != 2 || f.createdSpecs[0].Agent != f.createdSpecs[1].Agent || f.createdSpecs[0].Model != f.createdSpecs[1].Model || f.createdSpecs[0].Workspace != f.createdSpecs[1].Workspace || f.createdSpecs[0].RunID != f.createdSpecs[1].RunID || f.createdSpecs[0].AttemptID != f.createdSpecs[1].AttemptID || f.createdSpecs[0].Fence != f.createdSpecs[1].Fence {
 		t.Fatalf("replacement spec widened or changed: %+v", f.createdSpecs)
 	}
 	if live := f.liveAtBoundary; len(live) != 1 || live[0] != "session-2" {
@@ -719,7 +722,7 @@ func liveSessions(f *runtimeFake) []string {
 func seedRotation(t *testing.T, j *Journal, phase, summary, old, replacement string) contracts.JobClaim {
 	t.Helper()
 	c := testClaim()
-	spec := RuntimeSpec{RunID: c.RunID, AttemptID: c.AttemptID, Fence: "1", Prompt: buildPrompt(c), Agent: c.Agent, Model: "model", Permissions: c.PermissionRules}
+	spec := RuntimeSpec{RunID: c.RunID, AttemptID: c.AttemptID, Fence: "1", Prompt: buildPrompt(c), Agent: c.Agent, Model: "model"}
 	if _, err := j.SaveClaim(context.Background(), c, spec, "claimed"); err != nil {
 		t.Fatal(err)
 	}

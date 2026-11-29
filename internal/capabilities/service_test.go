@@ -817,7 +817,7 @@ func TestCapabilityTriggerRunnerOpenCodeResultChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer journal.Close()
-	engine := &runner.Engine{Control: controlClient, Runtime: runtime, Journal: journal, Routes: map[string]runner.Route{"worker-profile": {ProfileID: "worker-profile", RuntimeRouteID: "runtime", ModelRouteID: "model", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy, Harness: "opencode", Model: "fixture-model", ApprovalMode: "accept-edits"}}, Isolation: capabilityIntegrationIsolation{}, PollInterval: time.Millisecond}
+	engine := &runner.Engine{Control: controlClient, Runtime: runtime, Journal: journal, Routes: map[string]runner.Route{"worker-profile": {ProfileID: "worker-profile", RuntimeRouteID: "runtime", ModelRouteID: "model", IsolationPolicy: runner.OpenCodeWorkspaceWritePolicy, Harness: "opencode", Model: "fixture-model"}}, Isolation: capabilityIntegrationIsolation{}, PollInterval: time.Millisecond}
 
 	claim, err := controlClient.Claim(ctx)
 	if err != nil || claim == nil || claim.Role != "worker" {
