@@ -5,3 +5,4 @@
 - The background can look up the user's saved personal records and what was noted from earlier conversations.
 - The background can show content to the user on their Mac screen.
 - The background can ask the user for input through their Mac screen.
+- Operate the user's Mac, such as looking at the screen and clicking, when the user has switched that on.
