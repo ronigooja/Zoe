@@ -57,8 +57,8 @@ func TestOpenCodeObservationAttachmentWire(t *testing.T) {
 		{"request", literal + suffix, literal + suffix, nil, false, false, false}, // literal marker does not establish a baseline
 		{"request", prefix + suffix, prefix + suffix, nil, false, false, false},
 		{"request", prefix + suffix, "", nil, false, false, false}, // attachment-free text comparison still works
-		{"response", "[File attachment]", "[File attachment]", []openCodeAttachment{file}, false, false, false},
-		{"response", "[Audio attachment]", "[Audio attachment]", []openCodeAttachment{large}, true, false, false},
+		{"request", "[File attachment]", "[File attachment]", []openCodeAttachment{file}, false, false, false},
+		{"request", "[Audio attachment]", "[Audio attachment]", []openCodeAttachment{large}, true, false, false},
 	} {
 		in.Type, in.Text, in.CallID = tc.kind, tc.text, fmt.Sprintf("%032x", i+1)
 		in.Attachments, in.RequestSpans = nil, nil
@@ -124,7 +124,7 @@ func TestOpenCodeObservationAttachmentWire(t *testing.T) {
 	}
 
 	t.Run("server filtering preserves valid text", func(t *testing.T) {
-		in.Type, in.Text = "response", "fixture-credential\n\n"+marker
+		in.Type, in.Text = "request", "fixture-credential\n\n"+marker
 		start := len("fixture-credential\n\n")
 		in.Attachments = raw([]openCodeAttachment{{Kind: "image", Start: start, End: len(in.Text), Data: "AA=="}})
 		if w := ingress("POST", raw(in)); w.Code != 204 {
