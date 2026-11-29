@@ -19,6 +19,7 @@ public enum ModelMonitorTab: Hashable, Sendable {
     @Published public private(set) var selectedTab: ModelMonitorTab = .overview
     /// False while the user has scrolled away from the end of the selected tab. New entries do not move the list then.
     @Published public private(set) var isAtBottom = true
+    @Published fileprivate private(set) var disclosureRevision = 0
     /// Entries that arrived in each known tab while it was not followed. Cleared when the user returns to the end of that tab.
     @Published public private(set) var unseenCounts: [ModelMonitorTab: Int] = [:]
     /// Short label per call ID, unique across the whole buffer so one call has the same label in every tab.
@@ -94,6 +95,12 @@ public enum ModelMonitorTab: Hashable, Sendable {
         scrollFollow.jump()
         isAtBottom = true
         unseenCounts[selectedTab] = nil
+    }
+
+    fileprivate func noteDisclosure() {
+        scrollFollow.noteDisclosure()
+        isAtBottom = false
+        disclosureRevision += 1
     }
 
     /// Geometry from the timeline. Ignored when it belongs to a tab other than the selected one.
@@ -347,6 +354,7 @@ public struct ModelMonitorView: View {
 
     private var monitorList: some View {
         let tab = model.selectedTab
+        let disclosureRevision = model.disclosureRevision
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -364,15 +372,16 @@ public struct ModelMonitorView: View {
             }
             .coordinateSpace(name: Self.scrollSpace)
             .background(GeometryReader { geometry in
-                Color.clear.preference(key: ScrollMetricsKey.self, value: ScrollMetrics(viewportHeight: Double(geometry.size.height)))
+                Color.clear.preference(key: ScrollMetricsKey.self, value: ScrollMetrics(
+                    viewportHeight: Double(geometry.size.height), disclosureRevision: disclosureRevision))
             })
             .onPreferenceChange(ScrollMetricsKey.self) { metrics in
                 // Both values come from the same layout pass, so the distance is never computed from a stale viewport.
-                guard let viewportHeight = metrics.viewportHeight, let contentHeight = metrics.contentHeight,
+                guard metrics.disclosureRevision == model.disclosureRevision,
+                      let viewportHeight = metrics.viewportHeight, let contentHeight = metrics.contentHeight,
                       let contentBottom = metrics.contentBottom else { return }
                 model.measure(tab: tab, contentHeight: contentHeight, distanceFromBottom: contentBottom - viewportHeight)
             }
-            .defaultScrollAnchor(.bottom)
             .onAppear { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             .onChange(of: model.visibleEntries.last?.id) { _, _ in
                 if model.isAtBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
@@ -420,7 +429,8 @@ public struct ModelMonitorView: View {
                     shortCallID: model.callLabels[event.callID] ?? event.callID,
                     placement: placement(event.kind),
                     componentLabel: componentLabel(event.component),
-                    kindLabel: kindLabel(event.kind)
+                    kindLabel: kindLabel(event.kind),
+                    noteDisclosure: model.noteDisclosure
                 )
             }
         }
@@ -493,6 +503,7 @@ private struct ModelMonitorEventRow: View {
     let placement: Placement
     let componentLabel: String
     let kindLabel: String
+    let noteDisclosure: () -> Void
     @State private var expanded = false
     @State private var copied = false
     @State private var copyReset: Task<Void, Never>?
@@ -585,42 +596,41 @@ private struct ModelMonitorEventRow: View {
     @ViewBuilder private var payload: some View {
         // Display shows readable text; Copy still copies the complete formatted JSON.
         if let sections = event.requestSections(embeddedJSON: event.rendersEmbeddedJSON) {
-            InitialContextGroups(sections: sections, event: event, copied: copied) {
+            InitialContextGroups(sections: sections, event: event, copied: copied, noteDisclosure: noteDisclosure) {
                 if let full = event.formattedPayload { copyPayload(full) }
             }
         } else if let full = event.formattedPayload, !event.attachments.isEmpty, let text = event.payloadText {
             let supplement = event.attachmentSupplement
             let preview = ModelMonitorPreview(text + (supplement.isEmpty ? "" : "\n\n" + supplement))
+            payloadActions(full, characterCount: preview.isCut ? preview.totalCount : nil)
             if expanded || !preview.isCut {
                 AttachmentPartsView(parts: event.readableAttachmentParts)
                 if !supplement.isEmpty { Text(supplement).font(.caption.monospaced()).textSelection(.enabled) }
             } else {
                 Text(preview.text).font(.caption.monospaced()).textSelection(.enabled)
             }
-            HStack(spacing: 12) {
-                if preview.isCut {
-                    Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", (text + supplement).count)) { expanded.toggle() }
-                }
-                Button(copied ? uiText("Copied") : uiText("Copy")) { copyPayload(full) }
-            }.buttonStyle(.link).font(.caption)
         } else if let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
             let preview = ModelMonitorPreview(whole)
+            payloadActions(full, characterCount: preview.isCut ? preview.totalCount : nil)
             Text(expanded ? whole : preview.text)
                 .font(.caption.monospaced()).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 12) {
-                if preview.isCut {
-                    Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", whole.count)) {
-                        expanded.toggle()
-                    }
-                }
-                Button(copied ? uiText("Copied") : uiText("Copy")) { copyPayload(full) }
-            }
-            .buttonStyle(.link)
-            .font(.caption)
         }
+    }
+
+    private func payloadActions(_ full: String, characterCount: Int?) -> some View {
+        HStack(spacing: 12) {
+            if let characterCount {
+                Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", characterCount)) {
+                    updateMonitorDisclosure(noteDisclosure) { expanded.toggle() }
+                }
+            }
+            Button(copied ? uiText("Copied") : uiText("Copy")) { copyPayload(full) }
+        }
+        .buttonStyle(.link)
+        .font(.caption)
     }
 
     /// "Copied" shows only when the pasteboard accepted the write, and reverts after a short delay.
@@ -658,6 +668,7 @@ private struct InitialContextGroups: View {
     let sections: [ModelMonitorRequestSection]
     let event: ModelMonitorEvent
     let copied: Bool
+    let noteDisclosure: () -> Void
     let copy: () -> Void
     @State private var opened: Set<SectionKey> = []
 
@@ -665,10 +676,20 @@ private struct InitialContextGroups: View {
         let keys = allKeys
         let allOpen = !keys.isEmpty && keys.allSatisfy { opened.contains($0) }
         VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                if !keys.isEmpty {
+                    Button(allOpen ? uiText("Collapse all") : uiText("Expand all")) {
+                        updateMonitorDisclosure(noteDisclosure) { opened = allOpen ? [] : Set(keys) }
+                    }
+                }
+                Button(copied ? uiText("Copied") : uiText("Copy"), action: copy)
+            }
+            .buttonStyle(.link)
+            .font(.caption)
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(sections) { section in
                     if case .message = section.kind {
-                        InlineRequestMessage(section: section, title: title(section, nested: false))
+                        InlineRequestMessage(section: section, title: title(section, nested: false), noteDisclosure: noteDisclosure)
                     } else if case .unindexed = section.kind {
                         attachmentBody(section)
                     } else {
@@ -676,16 +697,6 @@ private struct InitialContextGroups: View {
                     }
                 }
             }
-            HStack(spacing: 12) {
-                if !keys.isEmpty {
-                    Button(allOpen ? uiText("Collapse all") : uiText("Expand all")) {
-                        opened = allOpen ? [] : Set(keys)
-                    }
-                }
-                Button(copied ? uiText("Copied") : uiText("Copy"), action: copy)
-            }
-            .buttonStyle(.link)
-            .font(.caption)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -719,7 +730,9 @@ private struct InitialContextGroups: View {
     private func disclosure(_ key: SectionKey, title: String, detail: String, indent: CGFloat) -> some View {
         let open = opened.contains(key)
         return Button {
-            if open { opened.remove(key) } else { opened.insert(key) }
+            updateMonitorDisclosure(noteDisclosure) {
+                if open { opened.remove(key) } else { opened.insert(key) }
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: open ? "chevron.down" : "chevron.right")
@@ -801,6 +814,7 @@ private struct InitialContextGroups: View {
 private struct InlineRequestMessage: View {
     let section: ModelMonitorRequestSection
     let title: String
+    let noteDisclosure: () -> Void
     @State private var expanded = false
 
     var body: some View {
@@ -808,17 +822,29 @@ private struct InlineRequestMessage: View {
         let preview = ModelMonitorPreview(text)
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption.weight(.semibold))
-            Text(expanded ? text : preview.text)
-                .font(.caption.monospaced()).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
             if preview.isCut {
                 Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", text.count)) {
-                    expanded.toggle()
+                    updateMonitorDisclosure(noteDisclosure) { expanded.toggle() }
                 }
                 .buttonStyle(.link)
                 .font(.caption)
             }
+            Text(expanded ? text : preview.text)
+                .font(.caption.monospaced()).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private func updateMonitorDisclosure(_ willChange: () -> Void, _ update: () -> Void) {
+    var transaction = Transaction(animation: nil)
+    transaction.disablesAnimations = true
+    if #available(macOS 15.0, *) {
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+    }
+    withTransaction(transaction) {
+        willChange()
+        update()
     }
 }
 
@@ -888,11 +914,15 @@ private struct AttachmentView: View {
 /// Timeline geometry from one layout pass. Each field is set only by its own source view; `reduce` merges them.
 private struct ScrollMetrics: Equatable {
     var viewportHeight: Double?
+    var disclosureRevision: Int?
     var contentHeight: Double?
     /// Content bottom edge in the scroll view's coordinates; the viewport bottom is `viewportHeight`.
     var contentBottom: Double?
 
-    init(viewportHeight: Double? = nil) { self.viewportHeight = viewportHeight }
+    init(viewportHeight: Double? = nil, disclosureRevision: Int? = nil) {
+        self.viewportHeight = viewportHeight
+        self.disclosureRevision = disclosureRevision
+    }
 
     init(contentHeight: Double, contentBottom: Double) {
         self.contentHeight = contentHeight
@@ -905,6 +935,7 @@ private struct ScrollMetricsKey: PreferenceKey {
     static func reduce(value: inout ScrollMetrics, nextValue: () -> ScrollMetrics) {
         let next = nextValue()
         value.viewportHeight = next.viewportHeight ?? value.viewportHeight
+        value.disclosureRevision = next.disclosureRevision ?? value.disclosureRevision
         value.contentHeight = next.contentHeight ?? value.contentHeight
         value.contentBottom = next.contentBottom ?? value.contentBottom
     }

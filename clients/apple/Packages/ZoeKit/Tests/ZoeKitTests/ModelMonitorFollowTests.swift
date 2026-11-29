@@ -31,6 +31,36 @@ final class ModelMonitorFollowTests: XCTestCase {
         XCTAssertTrue(follow.isAtBottom)
     }
 
+    func testDisclosurePausesFollowingUntilUserReturnsToBottom() {
+        var follow = ModelMonitorFollow()
+        follow.measure(contentHeight: 400, distanceFromBottom: 0)
+        follow.noteDisclosure()
+        XCTAssertFalse(follow.isAtBottom)
+        follow.measure(contentHeight: 460, distanceFromBottom: 60)
+        XCTAssertFalse(follow.isAtBottom)
+        follow.noteAppend()
+        follow.measure(contentHeight: 520, distanceFromBottom: 120)
+        XCTAssertFalse(follow.isAtBottom)
+        follow.measure(contentHeight: 520, distanceFromBottom: 0)
+        XCTAssertTrue(follow.isAtBottom)
+    }
+
+    func testDisclosureCancelsPendingJumpAndResumesAtShrunkenEnd() {
+        var follow = ModelMonitorFollow()
+        follow.measure(contentHeight: 400, distanceFromBottom: 0)
+        follow.measure(contentHeight: 400, distanceFromBottom: 150)
+        follow.jump()
+        follow.measure(contentHeight: 400, distanceFromBottom: 150)
+        follow.noteDisclosure()
+        XCTAssertFalse(follow.isAtBottom)
+        follow.measure(contentHeight: 460, distanceFromBottom: 210)
+        follow.measure(contentHeight: 460, distanceFromBottom: 180)
+        XCTAssertFalse(follow.isAtBottom)
+        follow.noteDisclosure()
+        follow.measure(contentHeight: 340, distanceFromBottom: 0)
+        XCTAssertTrue(follow.isAtBottom)
+    }
+
     func testUserScrollUpWhileContentGrowsIsDetectedAfterGrowthSettles() {
         var follow = ModelMonitorFollow()
         follow.measure(contentHeight: 400, distanceFromBottom: 0)

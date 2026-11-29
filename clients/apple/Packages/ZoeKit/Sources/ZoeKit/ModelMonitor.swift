@@ -615,6 +615,7 @@ public struct ModelMonitorFollow: Equatable, Sendable {
     public private(set) var isAtBottom = true
     private var contentHeight: Double?
     private var appendPending = false
+    private var disclosurePending = false
     /// Set by a programmatic jump: scroll-to-end animates through positions that are not user scrolls, so those are ignored until the end is reached.
     private var awaitingBottom = false
 
@@ -625,6 +626,7 @@ public struct ModelMonitorFollow: Equatable, Sendable {
         isAtBottom = true
         contentHeight = nil
         appendPending = false
+        disclosurePending = false
         awaitingBottom = false
     }
 
@@ -639,10 +641,22 @@ public struct ModelMonitorFollow: Equatable, Sendable {
         appendPending = true
     }
 
+    public mutating func noteDisclosure() {
+        isAtBottom = false
+        awaitingBottom = false
+        disclosurePending = true
+    }
+
     /// `distance` is the gap between the viewport bottom and the content bottom; zero or less means at the end.
     public mutating func measure(contentHeight height: Double, distanceFromBottom distance: Double) {
         let changed = contentHeight != height
         contentHeight = height
+        if disclosurePending {
+            disclosurePending = false
+            appendPending = false
+            isAtBottom = distance <= Self.bottomThreshold
+            return
+        }
         if changed || appendPending {
             appendPending = false
             return
