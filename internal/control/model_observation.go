@@ -52,7 +52,7 @@ func validModelObservationReason(typ, reason string) bool {
 		return false
 	}
 	switch reason {
-	case "poll_baseline_unknown", "queue_full", "upload_timeout", "network", "http_rejected":
+	case "poll_baseline_unknown", "upload_loss", "queue_full", "upload_timeout", "network", "http_rejected":
 		return true
 	default:
 		return false

@@ -26,7 +26,7 @@ type observationLease struct {
 	Boot                 string `json:"boot"`
 	Generation           uint64 `json:"generation"`
 	ConversationMetadata bool   `json:"conversation_metadata"`
-	SupportsScopedGaps   bool   `json:"supports_scoped_gaps"`
+	SupportsScopedGaps   bool   `json:"scoped_gap_reason"`
 	expires              time.Time
 }
 type observationItem struct {
