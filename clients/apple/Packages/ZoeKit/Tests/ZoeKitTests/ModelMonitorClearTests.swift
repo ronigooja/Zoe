@@ -9,15 +9,14 @@ final class ModelMonitorClearTests: XCTestCase {
             conversationID: "conv-1")))
     }
 
-    func testClearEmptiesFeedAndDropCount() {
-        var feed = ModelMonitorFeed(capacity: 2)
+    func testClearEmptiesFeed() {
+        var feed = ModelMonitorFeed()
         for id in 1...3 {
             feed.append(request(id))
         }
-        XCTAssertEqual(feed.droppedCount(component: nil), 1)
+        XCTAssertEqual(feed.visibleEntries(component: nil).map(\.id), [1, 2, 3])
         feed.clear()
         XCTAssertTrue(feed.visibleEntries(component: nil).isEmpty)
-        XCTAssertEqual(feed.droppedCount(component: nil), 0)
     }
 
     func testClearKeepsLaterEventsAndTheirPayloadsAsReceived() {

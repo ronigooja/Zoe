@@ -18,7 +18,6 @@ public struct ModelMonitorSpan: Equatable, Sendable {
     }
 
     static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool", "function", "tool_call", "tool_result"]
-    static let maxCount = 512
 
     /// Heading label as the source writes it.
     static func label(_ role: String) -> String {
@@ -33,7 +32,7 @@ public struct ModelMonitorSpan: Equatable, Sendable {
     /// each block (`label:\n` first, `\n\n` plus heading after an earlier block), and that only the last block may be incomplete,
     /// ending at the capture cut. Text after the last span is not spanned; it is shown raw.
     static func validated(_ spans: [ModelMonitorSpan]?, text: String?, truncated: Bool) -> [ModelMonitorSpan]? {
-        guard let spans, !spans.isEmpty, spans.count <= maxCount, let text else { return nil }
+        guard let spans, !spans.isEmpty, let text else { return nil }
         let bytes = Array(text.utf8)
         var previousEnd: Int?
         for (index, span) in spans.enumerated() {
@@ -147,30 +146,18 @@ public enum ModelMonitorUpdate: Equatable, Sendable {
     case reset
 }
 
-/// Bounded, component-filterable view buffer. Gaps are kept regardless of the filter.
+/// Component-filterable view buffer. Gaps are kept regardless of the filter.
 public struct ModelMonitorBuffer: Equatable, Sendable {
-    public static let defaultCapacity = 500
-    public let capacity: Int
     public private(set) var entries: [ModelMonitorEntry] = []
-    /// Number of oldest entries removed to keep the buffer within `capacity`.
-    public private(set) var droppedCount = 0
 
-    public init(capacity: Int = ModelMonitorBuffer.defaultCapacity) {
-        self.capacity = max(1, capacity)
-    }
+    public init() {}
 
     public mutating func append(_ entry: ModelMonitorEntry) {
-        let excess = entries.count + 1 - capacity
-        if excess > 0 {
-            entries.removeFirst(excess)
-            droppedCount += excess
-        }
         entries.append(entry)
     }
 
     public mutating func clear() {
         entries.removeAll()
-        droppedCount = 0
     }
 
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
@@ -191,13 +178,10 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
 /// Routes entries to separate bounded buffers. Isolated components (OpenCode context) cannot evict, count against, or relabel the shared
 /// Overview and component views. Gaps go to every buffer because a gap may hide events in any view.
 public struct ModelMonitorFeed: Equatable, Sendable {
-    private var shared: ModelMonitorBuffer
-    private var isolated: ModelMonitorBuffer
+    private var shared = ModelMonitorBuffer()
+    private var isolated = ModelMonitorBuffer()
 
-    public init(capacity: Int = ModelMonitorBuffer.defaultCapacity) {
-        shared = ModelMonitorBuffer(capacity: capacity)
-        isolated = ModelMonitorBuffer(capacity: capacity)
-    }
+    public init() {}
 
     public mutating func append(_ entry: ModelMonitorEntry) {
         switch entry.kind {
@@ -228,19 +212,12 @@ public struct ModelMonitorFeed: Equatable, Sendable {
             last = entry.id
             return ModelMonitorLocalRecord(entry)
         }
-        return try encoder.encode(ModelMonitorLocalSnapshot(entries: records,
-            droppedShared: component == nil || !ModelMonitorChannel.overviewExcludedComponents.contains(component ?? "") ? shared.droppedCount : 0,
-            droppedOpenCode: component == nil || ModelMonitorChannel.overviewExcludedComponents.contains(component ?? "") ? isolated.droppedCount : 0))
+        return try encoder.encode(ModelMonitorLocalSnapshot(entries: records, droppedShared: 0, droppedOpenCode: 0))
     }
 
     /// `component` is the selected tab: `nil` for Overview, otherwise the component name.
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
         buffer(for: component).visibleEntries(component: component)
-    }
-
-    /// Trimmed-entry count for the selected view only.
-    public func droppedCount(component: String?) -> Int {
-        buffer(for: component).droppedCount
     }
 
     /// Labels come from the selected view's buffer, so another buffer's calls cannot change them.
@@ -436,16 +413,13 @@ public struct ModelMonitorDiagnostics: Sendable {
 
 /// Readable display text for an event payload. Display only: copy keeps `ModelMonitorEvent.formattedPayload`.
 /// Strings keep their decoded characters, so quotes and newlines show as text and backslashes are not unescaped.
-/// A string that is entirely a JSON object or array is shown as structure, up to `maxNestedDepth` levels and `maxNestedBytes` each.
+/// A string that is entirely a JSON object or array is shown as structure, at every nesting level.
 public enum ModelMonitorPayloadText {
-    public static let maxNestedDepth = 2
-    public static let maxNestedBytes = 65_536
     private static let indent = "  "
 
     /// `embeddedJSON` also renders complete JSON objects and arrays found inside string leaves. The default is the generic renderer, unchanged.
     public static func render(_ payload: JSONValue, embeddedJSON: Bool = false) -> String {
-        let (value, depth) = resolve(payload, depth: 0)
-        return lines(value, depth: depth, embeddedJSON: embeddedJSON).joined(separator: "\n")
+        lines(resolve(payload), embeddedJSON: embeddedJSON).joined(separator: "\n")
     }
 
     /// Display text for one message. Without `embeddedJSON` the text is returned exactly as written.
@@ -478,38 +452,36 @@ public enum ModelMonitorPayloadText {
         switch role {
         case "tool", "function", "tool_result":
             guard let value = decodedNested(content) else { return content }
-            return lines(value, depth: 0, embeddedJSON: false).joined(separator: "\n")
+            return lines(value, embeddedJSON: false).joined(separator: "\n")
         case "tool_call":
             // Shape from `toolText`: the first line is the tool name, the remainder is its arguments.
             guard let newline = content.firstIndex(of: "\n") else { return content }
             let name = content[..<newline]
             guard let value = decodedNested(String(content[content.index(after: newline)...])) else { return content }
-            return ([String(name)] + lines(value, depth: 0, embeddedJSON: false)).joined(separator: "\n")
+            return ([String(name)] + lines(value, embeddedJSON: false)).joined(separator: "\n")
         default:
             return renderText(content, embeddedJSON: true)
         }
     }
 
-    /// Decodes a string that holds encoded JSON containers, within the depth limit. Returns the value and the depth reached.
-    private static func resolve(_ value: JSONValue, depth: Int) -> (JSONValue, Int) {
-        guard case let .string(text) = value, depth < maxNestedDepth, let nested = decodedNested(text) else {
-            return (value, depth)
-        }
-        return resolve(nested, depth: depth + 1)
+    /// Decodes a string that holds encoded JSON containers, at every nesting level.
+    private static func resolve(_ value: JSONValue) -> JSONValue {
+        guard case let .string(text) = value, let nested = decodedNested(text) else { return value }
+        return resolve(nested)
     }
 
     /// `value` is already resolved. Non-empty containers always start a block; scalars and empty containers may share a line with their key.
-    private static func lines(_ value: JSONValue, depth: Int, embeddedJSON: Bool) -> [String] {
+    private static func lines(_ value: JSONValue, embeddedJSON: Bool) -> [String] {
         switch value {
         case let .string(text):
-            let shown = embeddedJSON && depth < maxNestedDepth ? Embedded.expand(text, depth: depth) : text
+            let shown = embeddedJSON ? Embedded.expand(text) : text
             return shown.components(separatedBy: .newlines)
         case let .object(object):
             if object.isEmpty { return ["{}"] }
             var result: [String] = []
             for (key, child) in object.sorted(by: { $0.key < $1.key }) {
-                let (resolved, childDepth) = resolve(child, depth: depth)
-                let childLines = lines(resolved, depth: childDepth, embeddedJSON: embeddedJSON)
+                let resolved = resolve(child)
+                let childLines = lines(resolved, embeddedJSON: embeddedJSON)
                 if childLines.count == 1 && !isNonEmptyContainer(resolved) {
                     result.append("\(key): \(childLines[0])")
                 } else {
@@ -522,8 +494,8 @@ public enum ModelMonitorPayloadText {
             if items.isEmpty { return ["[]"] }
             var result: [String] = []
             for item in items {
-                let (resolved, itemDepth) = resolve(item, depth: depth)
-                let itemLines = lines(resolved, depth: itemDepth, embeddedJSON: embeddedJSON)
+                let resolved = resolve(item)
+                let itemLines = lines(resolved, embeddedJSON: embeddedJSON)
                 result += itemLines.enumerated().map { index, line in (index == 0 ? "- " : indent) + line }
             }
             return result
@@ -545,7 +517,7 @@ public enum ModelMonitorPayloadText {
     /// Only text that is wholly a JSON object or array is decoded; other text stays as written.
     private static func decodedNested(_ text: String) -> JSONValue? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.utf8.count <= maxNestedBytes, trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return nil }
+        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return nil }
         guard let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed.utf8)) else { return nil }
         switch decoded {
         case .object, .array: return decoded
@@ -555,27 +527,20 @@ public enum ModelMonitorPayloadText {
 
     /// OpenCode context text: finds complete JSON objects and arrays inside prose and renders each as structure.
     /// A span counts only if it decodes on its own; empty containers already have their readable form.
-    /// Pairing is one linear, string-aware pass, so malformed candidates are never rescanned. Each candidate is decoded at most once,
-    /// and all work is capped by `maxInputBytes`, `maxCandidateBytes` and `maxDecodeBytes`; anything beyond a cap stays as written.
+    /// Pairing is one linear, string-aware pass, so malformed candidates are never rescanned.
     private enum Embedded {
-        static let maxInputBytes = 1_048_576
-        static let maxCandidateBytes = 65_536
-        static let maxDecodeBytes = 1_048_576
-
-        static func expand(_ text: String, depth: Int = 0) -> String {
+        static func expand(_ text: String) -> String {
             let bytes = Array(text.utf8)
-            guard bytes.count <= maxInputBytes, bytes.contains(where: isOpener) else { return text }
+            guard bytes.contains(where: isOpener) else { return text }
             let closes = pairs(bytes)
             var output: [UInt8] = []
             output.reserveCapacity(bytes.count)
-            var decodeBudget = maxDecodeBytes
             var index = 0
             while index < bytes.count {
                 let end = closes[index]
-                if isOpener(bytes[index]), end >= 0, end - index < maxCandidateBytes, end - index + 1 <= decodeBudget {
-                    decodeBudget -= end - index + 1
+                if isOpener(bytes[index]), end >= 0 {
                     if let value = decode(bytes[index...end]) {
-                        let rendered = ModelMonitorPayloadText.lines(value, depth: depth + 1, embeddedJSON: false).joined(separator: "\n")
+                        let rendered = ModelMonitorPayloadText.lines(value, embeddedJSON: false).joined(separator: "\n")
                         output += Array(rendered.utf8)
                         index = end + 1
                         continue
@@ -659,6 +624,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private var linkOpen = false
     private var subscriptionID: String?
     private var lastSequence: Int64 = 0
+    private var reassembly: Data?
     private var nextEntryID = 0
     private(set) var status: ModelMonitorStatus = .idle
     private var lifecycle: Task<Void, Never>?
@@ -791,6 +757,43 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     public func received(_ data: Data) async {
         guard let frame = try? JSONDecoder().decode(WireFrame.self, from: data), frame.channel == Self.channel,
               let id = subscriptionID, frame.subscriptionID == id else { return }
+        if frame.type == "event_chunk" {
+            await receiveChunk(frame, id: id)
+            return
+        }
+        if reassembly != nil {
+            let replacesPartial = frame.type == "gap"
+            discardChunks(id: id, marker: !replacesPartial)
+        }
+        await process(frame, id: id)
+    }
+
+    private func receiveChunk(_ frame: WireFrame, id: String) async {
+        guard let encoded = frame.data, let bytes = Data(base64Encoded: encoded) else {
+            discardChunks(id: id)
+            return
+        }
+        var buffer = reassembly ?? Data()
+        buffer.append(bytes)
+        guard frame.final == true else {
+            reassembly = buffer
+            return
+        }
+        reassembly = nil
+        guard let whole = try? JSONDecoder().decode(WireFrame.self, from: buffer), whole.channel == Self.channel,
+              whole.type != "event_chunk", whole.subscriptionID == id else {
+            discardChunks(id: id)
+            return
+        }
+        await process(whole, id: id)
+    }
+
+    private func discardChunks(id: String, marker: Bool = true) {
+        reassembly = nil
+        if marker { emit(.gap) }
+    }
+
+    private func process(_ frame: WireFrame, id: String) async {
         switch frame.type {
         case "subscribed":
             setStatus(.live)
@@ -845,6 +848,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private func clearSubscription() {
         subscriptionID = nil
         lastSequence = 0
+        reassembly = nil
     }
 
     /// Metadata only: reason, correlation hash of the subscription ID, and sequence numbers. Never payload or message text.
@@ -890,9 +894,11 @@ fileprivate struct WireFrame: Decodable {
     let sequence: Int64?
     let event: WireEvent?
     let error: WireError?
+    let data: String?
+    let final: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case channel, type, sequence, event, error
+        case channel, type, sequence, event, error, data, final
         case subscriptionID = "subscription_id"
     }
 }

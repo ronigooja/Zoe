@@ -248,19 +248,17 @@ final class ModelMonitorChannelTests: XCTestCase {
         XCTAssertEqual(plan.count, 1)
     }
 
-    func testBufferIsBoundedAndKeepsGapsWhenFiltered() {
-        var buffer = ModelMonitorBuffer(capacity: 2)
+    func testBufferKeepsEveryEntryAndGapsWhenFiltered() {
+        var buffer = ModelMonitorBuffer()
         let event = ModelMonitorEvent(component: "steward", callID: "c", time: nil, kind: .request, payload: nil, truncated: false)
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(event)))
         buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
         buffer.append(ModelMonitorEntry(id: 3, kind: .event(ModelMonitorEvent(component: "worker", callID: "d", time: nil, kind: .response, payload: nil, truncated: false))))
-        XCTAssertEqual(buffer.entries.map(\.id), [2, 3])
-        XCTAssertEqual(buffer.droppedCount, 1)
-        XCTAssertEqual(buffer.visibleEntries(component: "steward").map(\.id), [2])
+        XCTAssertEqual(buffer.entries.map(\.id), [1, 2, 3])
+        XCTAssertEqual(buffer.visibleEntries(component: "steward").map(\.id), [1, 2])
         XCTAssertEqual(buffer.visibleEntries(component: nil).map(\.id), [2, 3])
         buffer.clear()
         XCTAssertTrue(buffer.entries.isEmpty)
-        XCTAssertEqual(buffer.droppedCount, 0)
     }
 
     func testConsecutiveBodiesAreDeliveredAsReceivedWithoutClientFiltering() async throws {
@@ -324,7 +322,7 @@ final class ModelMonitorChannelTests: XCTestCase {
 
     func testOpenCodeContextIsOnlyInItsOwnTabAndNotOverview() {
         XCTAssertTrue(ModelMonitorChannel.components.contains("opencode_context"))
-        var buffer = ModelMonitorBuffer(capacity: 10)
+        var buffer = ModelMonitorBuffer()
         let opencode = ModelMonitorEvent(component: "opencode_context", callID: "oc", time: nil, kind: .request, payload: .string("x"), truncated: false)
         let worker = ModelMonitorEvent(component: "worker", callID: "w", time: nil, kind: .request, payload: nil, truncated: false)
         let unknown = ModelMonitorEvent(component: "future_component", callID: "u", time: nil, kind: .request, payload: nil, truncated: false)
@@ -339,8 +337,109 @@ final class ModelMonitorChannelTests: XCTestCase {
     }
 
     /// An OpenCode flood must not evict, count against, or relabel Overview or Worker. Gaps stay visible in every view.
-    func testOpenCodeFloodDoesNotEvictOrCountAgainstSharedViews() {
-        var feed = ModelMonitorFeed(capacity: 2)
+    private func chunkFrames(_ frame: Data, id: String, pieces: Int) -> [Data] {
+        let size = (frame.count + pieces - 1) / pieces
+        return stride(from: 0, to: frame.count, by: size).map { start in
+            let piece = frame[start..<min(start + size, frame.count)]
+            let final = start + size >= frame.count
+            return Data(#"{"channel":"model_monitor","type":"event_chunk","subscription_id":"\#(id)","data":"\#(piece.base64EncodedString())","final":\#(final)}"#.utf8)
+        }
+    }
+
+    private func largeEventFrame(_ id: String, sequence: Int, callID: String) -> Data {
+        let text = String(repeating: "a", count: 40_000)
+        return Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":\#(sequence),"event":{"component":"worker","call_id":"\#(callID)","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"\#(text)"},"truncated":false}}"#.utf8)
+    }
+
+    private func subscribeLive(_ socket: FixtureMCPSocket, _ updates: inout AsyncStream<ModelMonitorUpdate>.Iterator) async throws -> String {
+        try await awaitFixture(socket, .sent(1))
+        let id = try subscriptionID(in: await socket.sent[0], type: "subscribe")
+        _ = await updates.next()
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)"}"#.utf8))
+        _ = await updates.next()
+        return id
+    }
+
+    func testChunkedEventIsReassembledAndSequencedNormally() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        let id = try await subscribeLive(socket, &updates)
+
+        for chunk in chunkFrames(largeEventFrame(id, sequence: 1, callID: "big"), id: id, pieces: 3) {
+            await socket.push(chunk)
+        }
+        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else {
+            return XCTFail("expected reassembled event")
+        }
+        XCTAssertEqual(event.callID, "big")
+        XCTAssertEqual(event.payloadText?.count, 40_000)
+
+        await socket.push(event(id, sequence: 2, callID: "after"))
+        let after = try await next(&updates)
+        XCTAssertTrue(after.isEvent)
+        await channel.stop()
+    }
+
+    func testChunkGapDiscardsPartialFrameAndMarksGap() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        let id = try await subscribeLive(socket, &updates)
+
+        let partial = chunkFrames(largeEventFrame(id, sequence: 1, callID: "lost"), id: id, pieces: 3)
+        await socket.push(partial[0])
+        await socket.push(event(id, sequence: 1, callID: "next"))
+        let gap = try await next(&updates)
+        XCTAssertTrue(gap.isGap)
+        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else {
+            return XCTFail("expected the following event")
+        }
+        XCTAssertEqual(event.callID, "next")
+        await channel.stop()
+    }
+
+    func testCorruptChunkedFrameIsDiscardedWithoutEvent() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        let id = try await subscribeLive(socket, &updates)
+
+        let truncated = largeEventFrame(id, sequence: 1, callID: "cut").prefix(1_000)
+        await socket.push(Data(#"{"channel":"model_monitor","type":"event_chunk","subscription_id":"\#(id)","data":"\#(Data(truncated).base64EncodedString())","final":true}"#.utf8))
+        let gap = try await next(&updates)
+        XCTAssertTrue(gap.isGap)
+        await socket.push(event(id, sequence: 1, callID: "ok"))
+        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else {
+            return XCTFail("expected the following event")
+        }
+        XCTAssertEqual(event.callID, "ok")
+        await channel.stop()
+    }
+
+    func testChunkForAnotherSubscriptionIsIgnored() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        let id = try await subscribeLive(socket, &updates)
+
+        let frames = chunkFrames(largeEventFrame(id, sequence: 1, callID: "other"), id: "someone-else", pieces: 2)
+        for chunk in frames { await socket.push(chunk) }
+        await socket.push(event(id, sequence: 1, callID: "mine"))
+        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else {
+            return XCTFail("expected the subscription's own event")
+        }
+        XCTAssertEqual(event.callID, "mine")
+        await channel.stop()
+    }
+
+    func testOpenCodeEntriesStayInTheirOwnViewWithoutTrimming() {
+        var feed = ModelMonitorFeed()
         func event(_ id: Int, _ component: String, _ callID: String) -> ModelMonitorEntry {
             ModelMonitorEntry(id: id, kind: .event(ModelMonitorEvent(component: component, callID: callID, time: nil, kind: .request, payload: nil, truncated: false)))
         }
@@ -350,16 +449,10 @@ final class ModelMonitorChannelTests: XCTestCase {
             feed.append(event(3 + index, "opencode_context", "oc-\(index)"))
         }
 
-        // Overview and Worker keep their entries and gap; the flood neither evicted them nor reported a drop.
         XCTAssertEqual(feed.visibleEntries(component: nil).map(\.id), [1, 2])
         XCTAssertEqual(feed.visibleEntries(component: "worker").map(\.id), [1, 2])
-        XCTAssertEqual(feed.droppedCount(component: nil), 0)
-        XCTAssertEqual(feed.droppedCount(component: "worker"), 0)
         XCTAssertEqual(feed.callLabels(component: nil)["worker-call"], "worker-c")
-
-        // The OpenCode tab is bounded by its own buffer: its gap and oldest events are the ones trimmed.
-        XCTAssertEqual(feed.visibleEntries(component: "opencode_context").map(\.id), [6, 7])
-        XCTAssertEqual(feed.droppedCount(component: "opencode_context"), 4)
+        XCTAssertEqual(feed.visibleEntries(component: "opencode_context").map(\.id), [2, 3, 4, 5, 6, 7])
         XCTAssertNotNil(feed.callLabels(component: "opencode_context")["oc-4"])
         XCTAssertNil(feed.callLabels(component: "opencode_context")["worker-call"])
     }

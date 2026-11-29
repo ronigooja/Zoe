@@ -24,15 +24,14 @@ final class ModelMonitorPayloadTextTests: XCTestCase {
         XCTAssertEqual(ModelMonitorPayloadText.render(.string("[not json")), "[not json")
     }
 
-    func testNestedEncodedJSONDecodesAtMostTwoLevels() {
-        // Level 0 and level 1 strings decode; the level 2 string stays as written, with its quotes intact.
+    func testNestedEncodedJSONDecodesAtEveryLevel() {
         let value = JSONValue.string(#"{"a":"{\"b\":\"{\\\"c\\\":1}\"}"}"#)
-        XCTAssertEqual(ModelMonitorPayloadText.render(value), "a:\n  b: {\"c\":1}")
+        XCTAssertEqual(ModelMonitorPayloadText.render(value), "a:\n  b:\n    c: 1")
     }
 
-    func testOversizedNestedStringIsNotDecoded() {
-        let raw = "{\"v\":\"" + String(repeating: "x", count: ModelMonitorPayloadText.maxNestedBytes) + "\"}"
-        XCTAssertEqual(ModelMonitorPayloadText.render(.string(raw)), raw)
+    func testLargeNestedStringIsDecoded() {
+        let raw = "{\"v\":\"" + String(repeating: "x", count: 200_000) + "\"}"
+        XCTAssertEqual(ModelMonitorPayloadText.render(.string(raw)), "v: " + String(repeating: "x", count: 200_000))
     }
 
     func testArraysAndEmptyContainersRender() {
@@ -85,9 +84,9 @@ final class ModelMonitorPayloadTextTests: XCTestCase {
         XCTAssertEqual(ModelMonitorPayloadText.renderText("{\"a\":1}", embeddedJSON: true), "a: 1")
     }
 
-    func testOversizedEmbeddedCandidateStaysAsWritten() {
+    func testLargeEmbeddedCandidateIsRendered() {
         let raw = "pre {\"v\":\"" + String(repeating: "x", count: 70_000) + "\"} post"
-        XCTAssertEqual(ModelMonitorPayloadText.render(.string(raw), embeddedJSON: true), raw)
+        XCTAssertEqual(ModelMonitorPayloadText.render(.string(raw), embeddedJSON: true), "pre v: " + String(repeating: "x", count: 70_000) + " post")
     }
 
     func testOnlyOpenCodeContextRendersEmbeddedJSON() {

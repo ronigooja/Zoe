@@ -15,7 +15,7 @@ final class ModelMonitorConversationTests: XCTestCase {
                                       conversationStart: true)
         XCTAssertTrue(event.conversationStart)
         XCTAssertNil(event.conversationID)
-        var buffer = ModelMonitorBuffer(capacity: 10)
+        var buffer = ModelMonitorBuffer()
         buffer.append(ModelMonitorEntry(id: 1, kind: .event(event)))
         buffer.append(request(2, conversation: nil))
         buffer.append(request(3, conversation: nil))
@@ -23,7 +23,7 @@ final class ModelMonitorConversationTests: XCTestCase {
     }
 
     func testRetainedBodiesAreNotAlteredByConversationOrderOrGaps() {
-        var buffer = ModelMonitorBuffer(capacity: 10)
+        var buffer = ModelMonitorBuffer()
         buffer.append(request(1, start: true))
         buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
         buffer.append(request(3))
@@ -36,7 +36,7 @@ final class ModelMonitorConversationTests: XCTestCase {
     }
 
     func testOpenCodeFeedKeepsBodiesWithinItsOwnBuffer() {
-        var feed = ModelMonitorFeed(capacity: 10)
+        var feed = ModelMonitorFeed()
         feed.append(request(1, component: "opencode_context"))
         feed.append(request(2, component: "opencode_context"))
         XCTAssertEqual(feed.visibleEntries(component: "opencode_context").map(\.id), [1, 2])

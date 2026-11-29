@@ -34,7 +34,7 @@ final class ModelMonitorSpanTests: XCTestCase {
 
     /// Appends in order with sequential IDs, as the feed does.
     private func buffer(_ entries: [ModelMonitorEntry]) -> ModelMonitorBuffer {
-        var buffer = ModelMonitorBuffer(capacity: 50)
+        var buffer = ModelMonitorBuffer()
         for (index, entry) in entries.enumerated() {
             buffer.append(ModelMonitorEntry(id: index + 1, kind: entry.kind))
         }
@@ -75,7 +75,7 @@ final class ModelMonitorSpanTests: XCTestCase {
     func testGapBetweenConsecutiveBodiesDoesNotHideOrAlterEither() {
         let round1 = build([("user", "a", true)])
         let round2 = build([("user", "a", true), ("assistant", "b", true)])
-        var buffer = ModelMonitorBuffer(capacity: 50)
+        var buffer = ModelMonitorBuffer()
         buffer.append(ModelMonitorEntry(id: 1, kind: event(id: "x", text: round1.text, spans: round1.spans).kind))
         buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
         buffer.append(ModelMonitorEntry(id: 3, kind: event(id: "y", text: round2.text, spans: round2.spans).kind))
@@ -162,11 +162,11 @@ final class ModelMonitorSpanTests: XCTestCase {
         }
     }
 
-    func testTooManySpansAreRejected() {
-        let blocks = Array(repeating: (role: "user", content: "x", complete: true), count: ModelMonitorSpan.maxCount + 1)
+    func testManyVerifiedSpansAreAllKept() {
+        let blocks = Array(repeating: (role: "user", content: "x", complete: true), count: 1_000)
         let built = build(blocks)
-        XCTAssertNil(ModelMonitorEvent(component: "opencode_context", callID: "m", time: nil, kind: .request,
-                                       payload: .object(["text": .string(built.text)]), truncated: false, requestSpans: built.spans).requestSpans)
+        XCTAssertEqual(ModelMonitorEvent(component: "opencode_context", callID: "m", time: nil, kind: .request,
+                                         payload: .object(["text": .string(built.text)]), truncated: false, requestSpans: built.spans).requestSpans, built.spans)
     }
 
     func testValidSpansOnTheCaptureCutKeepPartialTail() {

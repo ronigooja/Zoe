@@ -14,7 +14,6 @@ public enum ModelMonitorTab: Hashable, Sendable {
 @MainActor public final class ModelMonitorModel: ObservableObject {
     @Published public private(set) var status: ModelMonitorStatus = .idle
     @Published public private(set) var visibleEntries: [ModelMonitorEntry] = []
-    @Published public private(set) var droppedCount = 0
     @Published public private(set) var serverErrorSeen = false
     @Published public private(set) var selectedTab: ModelMonitorTab = .overview
     /// False while the user has scrolled away from the end of the selected tab. New entries do not move the list then.
@@ -118,7 +117,6 @@ public enum ModelMonitorTab: Hashable, Sendable {
         unseenCounts = [:]
         scrollFollow.reset()
         isAtBottom = true
-        droppedCount = 0
         serverErrorSeen = false
         status = .idle
         publish()
@@ -178,7 +176,6 @@ public enum ModelMonitorTab: Hashable, Sendable {
 
     private func publish() {
         visibleEntries = feed.visibleEntries(component: selectedComponent)
-        droppedCount = feed.droppedCount(component: selectedComponent)
         callLabels = feed.callLabels(component: selectedComponent)
     }
 }
@@ -209,10 +206,6 @@ public struct ModelMonitorView: View {
             if model.serverErrorSeen {
                 Text(uiText("Zoe reported a monitor error. The subscription continues."))
                     .font(.caption).foregroundStyle(.red).padding(4)
-            }
-            if model.droppedCount > 0 {
-                Text(uiFormat("%d older entries were removed from this view.", model.droppedCount))
-                    .font(.caption).foregroundStyle(.secondary).padding(4)
             }
             HStack {
                 Spacer()
@@ -403,7 +396,7 @@ public struct ModelMonitorView: View {
     @ViewBuilder private func row(_ entry: ModelMonitorEntry) -> some View {
         switch entry.kind {
         case .gap:
-            // Gap marker: unchanged in limit, appearance and location.
+            // Gap marker: appearance and location are unchanged.
             Label(uiText("Events may be missing here."), systemImage: "exclamationmark.triangle")
                 .font(.caption).foregroundStyle(.orange)
                 .frame(maxWidth: .infinity, alignment: .leading)
