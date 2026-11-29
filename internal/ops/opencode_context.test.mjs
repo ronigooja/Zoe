@@ -35,6 +35,7 @@ test("captures request settings structurally without exporting credentials or en
   assert.deepEqual(requestSettings({ tools: [], model: "fixture-model" }, []), { tools: [], model: "fixture-model" })
   assert.deepEqual(requestSettings({ input: "message", model: "" }, []), { tools: [] })
   assert.equal(requestSettings({ input: "message", previous_response_id: "opaque" }, []), undefined)
+  assert.equal(requestSettings({ input: "message", previous_interaction_id: "opaque" }, []), undefined)
 })
 
 test("decodes real SSE text and tool deltas without duplicating them", async () => {
@@ -68,6 +69,7 @@ test("derives ordered blocks only from the actual request", () => {
   assert.doesNotMatch(capture.text, /opaque/)
   for (const body of [
     { previous_response_id: "res_opaque", input: "more" },
+    { previous_interaction_id: "int_opaque", input: "more" },
     { conversation: "conv_opaque", input: "more" },
     { input: [{ type: "item_reference", id: "opaque" }, { role: "user", content: "more" }] },
   ]) {
@@ -91,6 +93,39 @@ function indexed(body, secrets = [], sparse = false) {
   const text = clean(capture.text, secrets)
   return { text, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, secrets, sparse) }
 }
+
+test("captures provider system channels without inventing unsupported content", () => {
+  const messages = [{ role: "user", content: "質問" }]
+  for (const body of [
+    { system: "始🙂", messages },
+    { system: [{ type: "text", text: "始" }, { type: "text", text: "🙂" }], messages },
+    { system_instruction: "始🙂", input: "質問" },
+  ]) {
+    const capture = indexed(body, [], true)
+    assert.equal(capture.incomplete, false)
+    const bytes = Buffer.from(capture.text)
+    assert.deepEqual(capture.spans.map(({ role, start, end }) => [role, bytes.subarray(start, end).toString()]),
+      [["system", Array.isArray(body.system) ? "始\n🙂" : "始🙂"], ["user", "質問"]])
+  }
+  const gemini = indexed({ systemInstruction: { parts: [{ text: "始🙂 fixture-secret" }, { text: "終" }] }, contents: [{ role: "user", parts: [{ text: "unknown" }] }] }, ["fixture-secret"], true)
+  assert.equal(gemini.incomplete, true)
+  assert.equal(gemini.text, "system:\n始🙂 [redacted]\n終\n\n[Model content unavailable]")
+  assert.equal(Buffer.from(gemini.text).subarray(gemini.spans[0].start, gemini.spans[0].end).toString(), "始🙂 [redacted]\n終")
+  const noRemainder = indexed({ system: "only" }, [], true)
+  assert.equal(noRemainder.incomplete, true)
+  assert.equal(noRemainder.text, "system:\nonly\n\n[Model content unavailable]")
+  for (const body of [
+    { system: "first", systemInstruction: { parts: [{ text: "second" }] }, messages },
+    { system_instruction: "first", instructions: "second", input: "質問" },
+    { system: [{ type: "image", text: "hidden" }], messages },
+  ]) {
+    const capture = indexed(body, [], true)
+    assert.equal(capture.incomplete, true)
+    assert.doesNotMatch(capture.text, /first|second|hidden/)
+    assert.ok(capture.spans.some(span => span.role === "user"))
+    assert.ok(!capture.spans.some(span => span.role === "system"))
+  }
+})
 
 test("indexes all redacted UTF-8 content beyond prior text limits", () => {
   const result = indexed({ messages: [
@@ -362,6 +397,12 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       ["built-in-default", "環\n\n境"],
       ["selected-file", "環\n\n境"],
       ["stale-file-marker", "環\n\n境"],
+      ["anthropic-wire", "環\n\n境"],
+      ["gemini-wire", "環\n\n境"],
+      ["snake-wire", "環\n\n境"],
+      ["conflicting-wire", "環\n\n境"],
+      ["provider-redacted", "環\n\nfixture-only"],
+      ["provider-reference", "環\n\n境"],
     ]
     const priorCount = count
     count += snapshots.length
@@ -395,7 +436,13 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
         hooks.get("http.request")({ ...outbound, request })
         assert.equal(await request.text(), body)
       } else {
-        const frame = JSON.stringify({ type: "response.create", instructions: wireText, input: sessionID === "missing-wire-input" ? undefined : sessionID })
+        const providerBody = sessionID === "anthropic-wire" || sessionID === "provider-redacted" ? { system: wireText, messages: [{ role: "user", content: sessionID }] } :
+          sessionID === "gemini-wire" ? { systemInstruction: { parts: [{ text: wireText }] }, contents: [{ role: "user", parts: [{ text: sessionID }] }] } :
+          sessionID === "snake-wire" ? { system_instruction: wireText, input: sessionID } :
+          sessionID === "provider-reference" ? { system_instruction: wireText, input: sessionID, previous_interaction_id: "opaque" } :
+          sessionID === "conflicting-wire" ? { system: wireText, system_instruction: wireText, messages: [{ role: "user", content: sessionID }] } :
+          { type: "response.create", instructions: wireText, input: sessionID === "missing-wire-input" ? undefined : sessionID }
+        const frame = JSON.stringify(providerBody)
         const send = { ...outbound, frame }
         hooks.get("experimental.ws.send")(send)
         assert.equal(send.frame, frame)
@@ -407,7 +454,14 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     })])).slice(priorCount)
     const bySession = sessionID => sourceEvents.find(value => value.text.endsWith(`user:\n${sessionID}`))
     const labels = sessionID => bySession(sessionID).context_sources?.map(({ source }) => source)
-    assert.equal(sourceEvents.filter(input => input.context_sources).length, 8)
+    assert.equal(sourceEvents.filter(input => input.context_sources).length, 11)
+    for (const sessionID of ["anthropic-wire", "snake-wire"]) {
+      assert.deepEqual(labels(sessionID), ["agent system", "model identity", "instructions", "plugin"])
+    }
+    const geminiSource = sourceEvents.find(value => value.text.endsWith("[Model content unavailable]") && value.context_sources)
+    assert.equal(geminiSource.incomplete, true)
+    assert.deepEqual(geminiSource.context_sources.map(({ source }) => source), ["agent system", "model identity", "instructions", "plugin"])
+    for (const sessionID of ["conflicting-wire", "provider-redacted", "provider-reference"]) assert.equal(labels(sessionID), undefined)
     for (const sessionID of ["different-wire", "duplicate-wire"]) {
       assert.deepEqual(labels(sessionID), ["agent system", "model identity", "plugin"])
     }

@@ -72,7 +72,7 @@ export function requestText(body) {
 }
 
 function referencesContext(body) {
-  return body.previous_response_id != null || body.conversation != null ||
+  return body.previous_response_id != null || body.previous_interaction_id != null || body.conversation != null ||
     (Array.isArray(body.input) && body.input.some(item => item?.type === "item_reference"))
 }
 
@@ -89,10 +89,27 @@ function structuredText(value) {
   return parts.join("\n")
 }
 
-export function requestCapture(body) {
+function providerSystem(body) {
+  const keys = ["system", "systemInstruction", "system_instruction"].filter(key => Object.hasOwn(body, key))
+  if (!keys.length) return { present: false }
+  if (keys.length !== 1 || body.instructions != null || (keys[0] !== "system" && Array.isArray(body.messages)) ||
+    (keys[0] !== "system_instruction" && body.input != null)) return { present: true }
+  const key = keys[0], value = body[key]
+  let parts
+  if (key === "system_instruction") parts = typeof value === "string" ? [value] : undefined
+  else if (key === "system" && typeof value === "string") parts = [value]
+  else {
+    const items = key === "system" ? value : object(value) ? value.parts : undefined
+    if (Array.isArray(items) && items.every(part => object(part) && typeof part.text === "string" &&
+      (part.type === undefined || (key === "system" && part.type === "text")))) parts = items.map(part => part.text)
+  }
+  return { present: true, parts }
+}
+
+export function requestCapture(body, system = providerSystem(body ?? {})) {
   const chat = Array.isArray(body?.messages)
   const items = chat ? body.messages : body?.input
-  if (typeof items !== "string" && !Array.isArray(items)) return { text: undefined, incomplete: true }
+  if (typeof items !== "string" && !Array.isArray(items) && !system.present) return { text: undefined, incomplete: true }
   const blocks = []
   let incomplete = false
   const add = (role, text, label = role, verified = true, systemParts) => blocks.push({ role, text, label, verified, systemParts })
@@ -128,10 +145,18 @@ export function requestCapture(body) {
     incomplete = true
     add(null, "[This request references earlier context not sent in this call.]", null, false)
   }
-  if (chat && (body.input != null || body.instructions != null)) unavailable()
-  if (!chat && body.instructions != null && body.instructions !== "") addText("system", body.instructions, "system", undefined, typeof body.instructions === "string")
+  if (system.present) {
+    if (system.parts) {
+      const text = system.parts.join("\n")
+      if (text) add("system", text, "system", true, system.parts)
+    } else unavailable()
+  }
+  if (chat && (body.input != null || (!system.present && body.instructions != null))) unavailable()
+  if (!chat && !system.present && body.instructions != null && body.instructions !== "") addText("system", body.instructions, "system", undefined, typeof body.instructions === "string")
   if (typeof items === "string") {
     add("user", items)
+  } else if (!Array.isArray(items)) {
+    unavailable()
   } else for (const item of items) {
     if (!chat && ["reasoning", "item_reference"].includes(item?.type)) continue
     if (!chat && ["function_call", "custom_tool_call"].includes(item?.type)) {
@@ -541,11 +566,12 @@ export default {
       return { id: id(), lease, session, conversation: conversationID(session, kind), firstPrimary }
     }
     function publishRequest(call, body, parts) {
-      const captured = object(body) ? requestCapture(body) : undefined
-      // Only compare supported standalone wire shapes with no alternate or
-      // conflicting system channel and no references to earlier input.
+      const system = object(body) ? providerSystem(body) : undefined
+      const captured = system ? requestCapture(body, system) : undefined
+      // Only compare supported standalone wire shapes with no conflicting
+      // system channel and no references to earlier input.
       const comparable = captured && !referencesContext(body) && (body.type === undefined || body.type === "response.create") &&
-        !["system", "systemInstruction", "system_instruction"].some(key => Object.hasOwn(body, key)) &&
+        (!system.present || system.parts !== undefined) &&
         !(Array.isArray(body.messages) && (body.input != null || body.instructions != null))
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
         call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined)
