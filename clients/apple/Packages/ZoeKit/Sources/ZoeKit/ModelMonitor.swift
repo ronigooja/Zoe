@@ -1,17 +1,6 @@
 import CryptoKit
 import Foundation
 
-/// One message of a request snapshot as the source certified it.
-public struct ModelMonitorMessage: Equatable, Sendable {
-    public let role: String
-    public let text: String
-
-    public init(role: String, text: String) {
-        self.role = role
-        self.text = text
-    }
-}
-
 /// One request block inside `payload.text`: UTF-8 byte offsets over the block content only, `end` exclusive.
 /// Headings and separators are implied by the canonical labels and are verified, never stored.
 public struct ModelMonitorSpan: Equatable, Sendable {
@@ -68,22 +57,6 @@ public struct ModelMonitorSpan: Equatable, Sendable {
     }
 }
 
-public struct ModelMonitorRequestDelta: Equatable, Sendable {
-    public enum Kind: String, Equatable, Sendable {
-        case spans, messages
-    }
-
-    public let baseSequence: Int64
-    public let skip: Int
-    public let kind: Kind
-
-    public init(baseSequence: Int64, skip: Int, kind: Kind) {
-        self.baseSequence = baseSequence
-        self.skip = skip
-        self.kind = kind
-    }
-}
-
 public enum ModelMonitorStatus: Equatable, Sendable {
     case idle, connecting, subscribing, live, reconnecting, ended, unauthorized
 }
@@ -101,26 +74,17 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let kind: ModelMonitorEventKind
     public let payload: JSONValue?
     public let truncated: Bool
-    /// Conversation stated by the source. Events are grouped only by component and this ID; without an ID nothing is grouped.
     public let conversationID: String?
     /// Affirmative fresh-context marker. `false` only means not known to be fresh, never that the context continued.
     public let conversationStart: Bool
     /// The source could not observe all content. Distinct from `truncated`, which means Zoe shortened the payload.
     public let incomplete: Bool
-    /// Request input as the source certified it. Used only to derive `appendedMessages`; the payload stays the displayed original.
-    public let requestMessages: [ModelMonitorMessage]?
-    public internal(set) var appendedMessages: [ModelMonitorMessage]?
     /// Block ranges of `payloadText`, validated on creation. Nil when absent or malformed; the payload still shows.
     public let requestSpans: [ModelMonitorSpan]?
-    /// First span shown as new in this conversation. Set by `ModelMonitorBuffer` only; nil shows the whole payload.
-    public internal(set) var appendedFromSpan: Int? = nil
-    public let sequence: Int64?
-    public let requestDelta: ModelMonitorRequestDelta?
 
     public init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
                 conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-                requestMessages: [ModelMonitorMessage]? = nil, requestSpans: [ModelMonitorSpan]? = nil,
-                sequence: Int64? = nil, requestDelta: ModelMonitorRequestDelta? = nil) {
+                requestSpans: [ModelMonitorSpan]? = nil) {
         self.component = component
         self.callID = callID
         self.time = time
@@ -130,11 +94,8 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.conversationID = conversationID
         self.conversationStart = conversationStart
         self.incomplete = incomplete
-        self.requestMessages = requestMessages
         self.requestSpans = component == "opencode_context" && kind == .request
             ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload), truncated: truncated) : nil
-        self.sequence = sequence
-        self.requestDelta = requestDelta
     }
 
     /// The `text` field of an OpenCode-style payload, if present.
@@ -148,19 +109,11 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     /// Readable full view. Span-backed requests render block by block; other payloads use the generic renderer. Copy still uses `formattedPayload`.
     public func readableText(embeddedJSON: Bool) -> String {
         if let spans = requestSpans, let text = payloadText {
-            return ModelMonitorPayloadText.renderSpans(text, spans, from: 0, embeddedJSON: embeddedJSON)
+            return ModelMonitorPayloadText.renderSpans(text, spans, embeddedJSON: embeddedJSON)
         }
         guard let payload else { return "" }
-        return ModelMonitorPayloadText.render(payload, embeddedJSON: embeddedJSON)
-    }
-
-    /// Readable text of the part new in this conversation, or nil when the whole payload is the view.
-    /// An empty string means the capture adds nothing new; a span-backed event then has no text, not a truncated one.
-    public func appendedText(embeddedJSON: Bool) -> String? {
-        if let from = appendedFromSpan, let spans = requestSpans, let text = payloadText {
-            return ModelMonitorPayloadText.renderSpans(text, spans, from: from, embeddedJSON: embeddedJSON)
-        }
-        return appendedMessages.map { ModelMonitorPayloadText.messagesText($0, embeddedJSON: embeddedJSON) }
+        let literal = kind == .request && (truncated || incomplete)
+        return ModelMonitorPayloadText.render(payload, embeddedJSON: embeddedJSON && !literal)
     }
 
     /// Complete pretty-printed payload. Display code decides what to preview; this value is never clipped.
@@ -201,19 +154,6 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
     public private(set) var entries: [ModelMonitorEntry] = []
     /// Number of oldest entries removed to keep the buffer within `capacity`.
     public private(set) var droppedCount = 0
-    private var baselines: [ConversationKey: ConversationBaseline] = [:]
-
-    private struct ConversationKey: Hashable, Sendable {
-        let component: String
-        let id: String
-    }
-
-    private struct ConversationBaseline: Equatable, Sendable {
-        let entryID: Int
-        let sequence: Int64
-        let kind: ModelMonitorRequestDelta.Kind
-        let count: Int
-    }
 
     public init(capacity: Int = ModelMonitorBuffer.defaultCapacity) {
         self.capacity = max(1, capacity)
@@ -224,67 +164,13 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
         if excess > 0 {
             entries.removeFirst(excess)
             droppedCount += excess
-            // History never outlives the entry that carried it, so trimming ends the baseline.
-            let retained = Set(entries.map(\.id))
-            baselines = baselines.filter { retained.contains($0.value.entryID) }
         }
-        let annotated = annotate(entry)
-        entries.append(annotated)
+        entries.append(entry)
     }
 
     public mutating func clear() {
         entries.removeAll()
         droppedCount = 0
-        baselines.removeAll()
-    }
-
-    private mutating func annotate(_ entry: ModelMonitorEntry) -> ModelMonitorEntry {
-        guard case let .event(event) = entry.kind else {
-            baselines.removeAll()
-            return entry
-        }
-        guard let conversation = event.conversationID, !conversation.isEmpty else { return entry }
-        let key = ConversationKey(component: event.component, id: conversation)
-        if event.kind == .error {
-            baselines[key] = nil
-            return entry
-        }
-        guard event.kind == .request else { return entry }
-        var annotated = event
-        if let delta = event.requestDelta, !event.conversationStart, let base = baselines[key] {
-            annotated = Self.applying(delta, base: base, to: event)
-        }
-        baselines[key] = Self.baseline(for: event, entryID: entry.id)
-        return ModelMonitorEntry(id: entry.id, kind: .event(annotated))
-    }
-
-    private static func applying(_ delta: ModelMonitorRequestDelta, base: ConversationBaseline, to event: ModelMonitorEvent) -> ModelMonitorEvent {
-        guard base.sequence == delta.baseSequence, base.kind == delta.kind, delta.skip > 0, delta.skip <= base.count else { return event }
-        var annotated = event
-        switch delta.kind {
-        case .spans:
-            guard let spans = event.requestSpans, delta.skip <= leadingCompleteCount(spans) else { return event }
-            annotated.appendedFromSpan = delta.skip
-        case .messages:
-            guard !event.truncated, !event.incomplete, let messages = event.requestMessages,
-                  delta.skip == base.count, delta.skip <= messages.count else { return event }
-            annotated.appendedMessages = Array(messages.dropFirst(delta.skip))
-        }
-        return annotated
-    }
-
-    private static func baseline(for event: ModelMonitorEvent, entryID: Int) -> ConversationBaseline? {
-        guard let sequence = event.sequence else { return nil }
-        if let spans = event.requestSpans, !spans.isEmpty {
-            let count = leadingCompleteCount(spans)
-            return count > 0 ? ConversationBaseline(entryID: entryID, sequence: sequence, kind: .spans, count: count) : nil
-        }
-        guard !event.truncated, !event.incomplete, let messages = event.requestMessages, !messages.isEmpty else { return nil }
-        return ConversationBaseline(entryID: entryID, sequence: sequence, kind: .messages, count: messages.count)
-    }
-
-    private static func leadingCompleteCount(_ spans: [ModelMonitorSpan]) -> Int {
-        spans.prefix(while: { $0.complete }).count
     }
 
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
@@ -567,13 +453,13 @@ public enum ModelMonitorPayloadText {
         embeddedJSON ? Embedded.expand(text) : text
     }
 
-    /// Display text for span-backed request text from block `from` on. Complete blocks render with their heading and may show
+    /// Display text for span-backed request text. Complete blocks render with their heading and may show
     /// embedded JSON; an incomplete block and the unspanned tail stay raw, so partial JSON is never interpreted.
     /// The tail follows the last span after exactly one `\n\n` separator; its heading is not reconstructed.
-    public static func renderSpans(_ text: String, _ spans: [ModelMonitorSpan], from: Int, embeddedJSON: Bool) -> String {
+    public static func renderSpans(_ text: String, _ spans: [ModelMonitorSpan], embeddedJSON: Bool) -> String {
         let bytes = Array(text.utf8)
         var parts: [String] = []
-        for span in spans[min(from, spans.count)...] {
+        for span in spans {
             let content = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
             parts.append("\(ModelMonitorSpan.label(span.role)):\n\(renderBlock(span.role, content, complete: span.complete, embeddedJSON: embeddedJSON))")
         }
@@ -602,11 +488,6 @@ public enum ModelMonitorPayloadText {
         default:
             return renderText(content, embeddedJSON: true)
         }
-    }
-
-    /// Readable "role: text" lines for appended messages. Display only; copy still uses the complete payload.
-    public static func messagesText(_ messages: [ModelMonitorMessage], embeddedJSON: Bool) -> String {
-        messages.map { "\($0.role):\n  \(renderText($0.text, embeddedJSON: embeddedJSON).replacingOccurrences(of: "\n", with: "\n  "))" }.joined(separator: "\n")
     }
 
     /// Decodes a string that holds encoded JSON containers, within the depth limit. Returns the value and the depth reached.
@@ -778,7 +659,6 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private var linkOpen = false
     private var subscriptionID: String?
     private var lastSequence: Int64 = 0
-    private var acceptsRequestDeltas = false
     private var nextEntryID = 0
     private(set) var status: ModelMonitorStatus = .idle
     private var lifecycle: Task<Void, Never>?
@@ -913,7 +793,6 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
               let id = subscriptionID, frame.subscriptionID == id else { return }
         switch frame.type {
         case "subscribed":
-            acceptsRequestDeltas = frame.serverRequestDelta == true
             setStatus(.live)
         case "event":
             guard let sequence = frame.sequence, sequence > lastSequence else { return }
@@ -922,7 +801,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
                 emit(.gap)
             }
             lastSequence = sequence
-            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire, sequence: sequence, acceptsRequestDelta: acceptsRequestDeltas) {
+            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire) {
                 emit(.event(event))
             }
             setStatus(.live)
@@ -966,7 +845,6 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private func clearSubscription() {
         subscriptionID = nil
         lastSequence = 0
-        acceptsRequestDeltas = false
     }
 
     /// Metadata only: reason, correlation hash of the subscription ID, and sequence numbers. Never payload or message text.
@@ -1000,10 +878,8 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     }
 
     private func frame(_ type: String, _ id: String) throws -> Data {
-        let subscribes = type == "subscribe"
-        return try JSONEncoder().encode(OutboundFrame(channel: Self.channel, type: type, subscriptionID: id,
-                                                      includeOpenCodeContext: subscribes ? true : nil,
-                                                      serverRequestDelta: subscribes ? true : nil))
+        try JSONEncoder().encode(OutboundFrame(channel: Self.channel, type: type, subscriptionID: id,
+                                               includeOpenCodeContext: type == "subscribe" ? true : nil))
     }
 }
 
@@ -1014,12 +890,10 @@ fileprivate struct WireFrame: Decodable {
     let sequence: Int64?
     let event: WireEvent?
     let error: WireError?
-    let serverRequestDelta: Bool?
 
     enum CodingKeys: String, CodingKey {
         case channel, type, sequence, event, error
         case subscriptionID = "subscription_id"
-        case serverRequestDelta = "server_request_delta"
     }
 }
 
@@ -1034,35 +908,15 @@ fileprivate struct WireEvent: Decodable {
     let conversationID: String?
     let conversationStart: Bool?
     let incomplete: Bool?
-    let requestMessages: LossyMessages?
     let requestSpans: LossySpans?
-    let requestDelta: WireRequestDelta?
 
     enum CodingKeys: String, CodingKey {
         case component, time, type, payload, truncated, incomplete
         case callID = "call_id"
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
-        case requestMessages = "request_messages"
         case requestSpans = "request_spans"
-        case requestDelta = "request_delta"
     }
-}
-
-fileprivate struct WireRequestDelta: Decodable {
-    let baseSequence: Int64
-    let skip: Int
-    let kind: String
-
-    enum CodingKeys: String, CodingKey {
-        case baseSequence = "base_sequence"
-        case skip, kind
-    }
-}
-
-fileprivate struct WireMessage: Decodable {
-    let role: String
-    let text: String
 }
 
 fileprivate struct WireSpan: Decodable {
@@ -1081,15 +935,6 @@ fileprivate struct LossySpans: Decodable {
     }
 }
 
-/// A malformed snapshot is dropped, not the event: without a certain snapshot no delta is derived, and the payload still shows.
-fileprivate struct LossyMessages: Decodable {
-    let values: [WireMessage]?
-
-    init(from decoder: Decoder) throws {
-        values = try? decoder.singleValueContainer().decode([WireMessage].self)
-    }
-}
-
 fileprivate struct WireError: Decodable {
     let code: String
 }
@@ -1100,30 +945,22 @@ fileprivate struct OutboundFrame: Encodable {
     let subscriptionID: String
     /// Set only on subscribe. Servers that predate OpenCode context omit it, and old clients never request it.
     let includeOpenCodeContext: Bool?
-    let serverRequestDelta: Bool?
 
     enum CodingKeys: String, CodingKey {
         case channel, type
         case subscriptionID = "subscription_id"
         case includeOpenCodeContext = "include_opencode_context"
-        case serverRequestDelta = "server_request_delta"
     }
 }
 
 fileprivate extension ModelMonitorEvent {
-    init?(wire: WireEvent, sequence: Int64, acceptsRequestDelta: Bool) {
+    init?(wire: WireEvent) {
         guard let kind = ModelMonitorEventKind(rawValue: wire.type) else { return nil }
-        let delta = wire.requestDelta.flatMap { value -> ModelMonitorRequestDelta? in
-            guard acceptsRequestDelta, kind == .request, let deltaKind = ModelMonitorRequestDelta.Kind(rawValue: value.kind) else { return nil }
-            return ModelMonitorRequestDelta(baseSequence: value.baseSequence, skip: value.skip, kind: deltaKind)
-        }
         // Same validation path as every other construction: spans are checked against the payload text here.
         self.init(component: wire.component, callID: wire.callID, time: Self.parseTime(wire.time), kind: kind, payload: wire.payload,
                   truncated: wire.truncated ?? false, conversationID: wire.conversationID,
                   conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
-                  requestMessages: wire.requestMessages?.values?.map { ModelMonitorMessage(role: $0.role, text: $0.text) },
-                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) },
-                  sequence: sequence, requestDelta: delta)
+                  requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) })
     }
 
     static func parseTime(_ text: String) -> Date? {

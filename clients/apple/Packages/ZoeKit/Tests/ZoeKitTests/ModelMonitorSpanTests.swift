@@ -20,13 +20,11 @@ final class ModelMonitorSpanTests: XCTestCase {
         return (text, spans)
     }
 
-    private func event(id callID: String, sequence: Int64, kind: ModelMonitorEventKind = .request, conversation: String? = "conv",
-                       truncated: Bool = false, incomplete: Bool = false, text: String, spans: [ModelMonitorSpan]?,
-                       delta: ModelMonitorRequestDelta? = nil) -> ModelMonitorEntry {
+    private func event(id callID: String, kind: ModelMonitorEventKind = .request, conversation: String? = "conv",
+                       truncated: Bool = false, incomplete: Bool = false, text: String, spans: [ModelMonitorSpan]?) -> ModelMonitorEntry {
         ModelMonitorEntry(id: 0, kind: .event(ModelMonitorEvent(
             component: "opencode_context", callID: callID, time: nil, kind: kind, payload: .object(["text": .string(text)]),
-            truncated: truncated, conversationID: conversation, incomplete: incomplete, requestSpans: spans,
-            sequence: sequence, requestDelta: delta)))
+            truncated: truncated, conversationID: conversation, incomplete: incomplete, requestSpans: spans)))
     }
 
     private func eventValue(_ entry: ModelMonitorEntry) -> ModelMonitorEvent {
@@ -43,16 +41,12 @@ final class ModelMonitorSpanTests: XCTestCase {
         return buffer
     }
 
-    private func spansDelta(_ base: Int64, _ skip: Int) -> ModelMonitorRequestDelta {
-        ModelMonitorRequestDelta(baseSequence: base, skip: skip, kind: .spans)
-    }
-
     private let longRead = "read\n" + #"{"path":"/fixture/one.txt","lines":[1,2,3],"mode":"full"}"#
     private let longResult = #"{"files":[{"name":"one.txt","size":11},{"name":"two.txt","size":22}],"ok":true}"#
 
-    // MARK: Two-round long tool conversation
+    // MARK: Consecutively delivered bodies
 
-    func testSecondRoundShowsOnlyTheRemainderAfterTheServerMarkedBlocks() {
+    func testConsecutiveBodiesAreShownExactlyAsReceived() {
         let round1 = build([
             ("user", "Read the fixture", true),
             ("tool_call", longRead, true),
@@ -65,25 +59,41 @@ final class ModelMonitorSpanTests: XCTestCase {
             ("assistant", "Both files read", false),
         ])
         let buffer = buffer([
-            event(id: "r1", sequence: 1, truncated: true, text: round1.text, spans: round1.spans),
-            event(id: "r2", sequence: 2, truncated: true, text: round2.text, spans: round2.spans, delta: spansDelta(1, 2)),
+            event(id: "r1", truncated: true, text: round1.text, spans: round1.spans),
+            event(id: "r2", truncated: true, text: round2.text, spans: round2.spans),
         ])
-        guard case let .event(second) = buffer.visibleEntries(component: "opencode_context").last?.kind else { return XCTFail() }
-        XCTAssertEqual(second.appendedFromSpan, 2)
-        XCTAssertEqual(second.appendedText(embeddedJSON: false),
-                       "Tool result:\n" + longResult + "\n\nassistant:\nBoth files read")
-        XCTAssertFalse(second.appendedText(embeddedJSON: false)!.contains("Read the fixture"))
+        let entries = buffer.visibleEntries(component: "opencode_context")
+        XCTAssertEqual(entries.count, 2)
+        guard case let .event(first) = entries[0].kind, case let .event(second) = entries[1].kind else { return XCTFail() }
+        XCTAssertEqual(first.payloadText, round1.text)
         XCTAssertEqual(second.payloadText, round2.text)
+        XCTAssertEqual(second.requestSpans, round2.spans)
+        XCTAssertEqual(second.readableText(embeddedJSON: false), ModelMonitorPayloadText.renderSpans(round2.text, round2.spans, embeddedJSON: false))
+        XCTAssertTrue(second.readableText(embeddedJSON: false).contains("Read the fixture"))
     }
 
-    func testStructuredToolJSONRendersPerCompleteBlockInTheFullView() {
+    func testGapBetweenConsecutiveBodiesDoesNotHideOrAlterEither() {
+        let round1 = build([("user", "a", true)])
+        let round2 = build([("user", "a", true), ("assistant", "b", true)])
+        var buffer = ModelMonitorBuffer(capacity: 50)
+        buffer.append(ModelMonitorEntry(id: 1, kind: event(id: "x", text: round1.text, spans: round1.spans).kind))
+        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
+        buffer.append(ModelMonitorEntry(id: 3, kind: event(id: "y", text: round2.text, spans: round2.spans).kind))
+        XCTAssertEqual(buffer.entries.map(\.id), [1, 2, 3])
+        guard case let .event(first) = buffer.entries[0].kind, case let .event(second) = buffer.entries[2].kind else { return XCTFail() }
+        XCTAssertEqual(first.payloadText, round1.text)
+        XCTAssertEqual(second.payloadText, round2.text)
+        XCTAssertEqual(second.readableText(embeddedJSON: false), "user:\na\n\nassistant:\nb")
+    }
+
+    func testSecondRoundRendersStructuredToolJSONFromVerifiedSpansOnly() {
         let round = build([
             ("user", "Read the fixture", true),
             ("tool_call", longRead, true),
             ("tool", longResult, true),
             ("tool_result", #"{"partial":["#, false),
         ])
-        let value = eventValue(event(id: "t", sequence: 1, truncated: true, text: round.text, spans: round.spans))
+        let value = eventValue(event(id: "t", truncated: true, text: round.text, spans: round.spans))
         let full = value.readableText(embeddedJSON: true)
         XCTAssertTrue(full.contains("Tool call:\nread\nlines:"))
         XCTAssertTrue(full.contains("path: /fixture/one.txt"))
@@ -91,82 +101,42 @@ final class ModelMonitorSpanTests: XCTestCase {
         XCTAssertTrue(full.hasSuffix("Tool result:\n{\"partial\":["))
     }
 
-    func testServerMarkedPrefixKeepsUnindexedTailVisible() {
-        let round = build([("user", "repeat", true), ("assistant", "old reply", true)])
+    func testVerifiedSpansStillRenderCompleteToolJSON() {
+        let round = build([
+            ("tool_call", longRead, true),
+            ("tool_result", longResult, true),
+            ("tool_result", #"{"partial":["#, false),
+        ])
+        let value = ModelMonitorEvent(component: "opencode_context", callID: "v", time: nil, kind: .request,
+                                      payload: .object(["text": .string(round.text)]), truncated: true, requestSpans: round.spans)
+        XCTAssertEqual(value.requestSpans, round.spans)
+        XCTAssertTrue(value.readableText(embeddedJSON: true).contains("files:\n  - name: one.txt"))
+        XCTAssertTrue(value.readableText(embeddedJSON: true).hasSuffix("Tool result:\n{\"partial\":["))
+    }
+
+    func testUnspannedTruncatedRequestKeepsNestedToolJSONLiteral() {
+        let text = "tool_result:\n" + longResult + "\n\ntool_result:\n" + #"{"partial":["#
+        let value = ModelMonitorEvent(component: "opencode_context", callID: "u", time: nil, kind: .request,
+                                      payload: .object(["text": .string(text)]), truncated: true, requestSpans: nil)
+        XCTAssertNil(value.requestSpans)
+        XCTAssertEqual(value.readableText(embeddedJSON: true), ModelMonitorPayloadText.render(.object(["text": .string(text)])))
+        XCTAssertTrue(value.readableText(embeddedJSON: true).contains(#"{"files":[{"name":"one.txt""#))
+        XCTAssertFalse(value.readableText(embeddedJSON: true).contains("files:\n  - name: one.txt"))
+    }
+
+    func testUnindexedTailStaysLiteralAfterVerifiedPrefix() {
         let prefix = build([("user", "repeat", true)])
-        let tail = "Tool result:\nunsupported but observed"
-        let entries = buffer([
-            event(id: "old", sequence: 1, text: round.text, spans: round.spans),
-            event(id: "new", sequence: 2, incomplete: true, text: prefix.text + "\n\n" + tail, spans: prefix.spans, delta: spansDelta(1, 1)),
-        ]).entries
-        XCTAssertEqual(eventValue(entries[1]).appendedText(embeddedJSON: true), tail)
+        let tail = "Tool result:\n" + longResult
+        let value = ModelMonitorEvent(component: "opencode_context", callID: "p", time: nil, kind: .request,
+                                      payload: .object(["text": .string(prefix.text + "\n\n" + tail)]), truncated: true,
+                                      requestSpans: prefix.spans)
+        XCTAssertEqual(value.readableText(embeddedJSON: true), "user:\nrepeat\n\n" + tail)
     }
 
     func testFullViewWithoutEmbeddedRenderingKeepsEveryBlockVerbatim() {
         let round = build([("user", "u", true), ("tool_call", longRead, true)])
-        let value = eventValue(event(id: "v", sequence: 1, text: round.text, spans: round.spans))
+        let value = eventValue(event(id: "v", text: round.text, spans: round.spans))
         XCTAssertEqual(value.readableText(embeddedJSON: false), round.text)
-    }
-
-    func testIdenticalSecondRoundSaysNoNewRequestMessagesCaptured() {
-        let round = build([("user", "hello", true), ("assistant", "hi", true)])
-        let buffer = buffer([
-            event(id: "a", sequence: 1, text: round.text, spans: round.spans),
-            event(id: "b", sequence: 2, text: round.text, spans: round.spans, delta: spansDelta(1, 2)),
-        ])
-        guard case let .event(second) = buffer.visibleEntries(component: "opencode_context").last?.kind else { return XCTFail() }
-        XCTAssertEqual(second.appendedText(embeddedJSON: false), "")
-        XCTAssertEqual(second.payloadText, round.text)
-    }
-
-    func testRequestWithoutServerMarkerShowsWholePayload() {
-        let round1 = build([("user", "a", true), ("assistant", "b", true)])
-        let round2 = build([("user", "a", true), ("assistant", "b", true), ("user", "c", true)])
-        let buffer = buffer([
-            event(id: "p", sequence: 1, text: round1.text, spans: round1.spans),
-            event(id: "q", sequence: 2, text: round2.text, spans: round2.spans),
-        ])
-        guard case let .event(second) = buffer.visibleEntries(component: "opencode_context").last?.kind else { return XCTFail() }
-        XCTAssertNil(second.appendedFromSpan)
-        XCTAssertNil(second.appendedText(embeddedJSON: false))
-    }
-
-    func testServerMarkerWithNoRetainedBaselineIsIgnored() {
-        let round1 = build([("user", "a", true)])
-        let round2 = build([("user", "a", true), ("assistant", "b", true)])
-        var buffer = ModelMonitorBuffer(capacity: 50)
-        buffer.append(ModelMonitorEntry(id: 1, kind: event(id: "x", sequence: 1, text: round1.text, spans: round1.spans).kind))
-        buffer.append(ModelMonitorEntry(id: 2, kind: .gap))
-        buffer.append(ModelMonitorEntry(id: 3, kind: event(id: "y", sequence: 3, text: round2.text, spans: round2.spans,
-                                                           delta: spansDelta(1, 1)).kind))
-        guard case let .event(second) = buffer.entries.last?.kind else { return XCTFail() }
-        XCTAssertNil(second.appendedFromSpan)
-    }
-
-    func testMarkerSkippingMoreThanTheBaselineIsIgnored() {
-        let round1 = build([("user", "a", true)])
-        let round2 = build([("user", "a", true), ("assistant", "b", true)])
-        let buffer = buffer([
-            event(id: "x", sequence: 1, text: round1.text, spans: round1.spans),
-            event(id: "y", sequence: 2, text: round2.text, spans: round2.spans, delta: spansDelta(1, 2)),
-        ])
-        guard case let .event(second) = buffer.entries.last?.kind else { return XCTFail() }
-        XCTAssertNil(second.appendedFromSpan)
-    }
-
-    func testTruncatedReplyDoesNotResetTheRequestBaseline() {
-        let round1 = build([("user", "a", true)])
-        let round2 = build([("user", "a", true), ("user", "b", true)])
-        let reply = ModelMonitorEntry(id: 0, kind: .event(ModelMonitorEvent(
-            component: "opencode_context", callID: "rp", time: nil, kind: .response, payload: .object(["text": .string("cut")]),
-            truncated: true, conversationID: "conv", sequence: 2)))
-        let buffer = buffer([
-            event(id: "r1", sequence: 1, text: round1.text, spans: round1.spans),
-            reply,
-            event(id: "r2", sequence: 3, text: round2.text, spans: round2.spans, delta: spansDelta(1, 1)),
-        ])
-        guard case let .event(second) = buffer.visibleEntries(component: "opencode_context").last?.kind else { return XCTFail() }
-        XCTAssertEqual(second.appendedFromSpan, 1)
     }
 
     // MARK: Malformed offsets and UTF-8

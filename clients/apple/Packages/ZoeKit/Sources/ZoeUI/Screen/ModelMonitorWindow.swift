@@ -559,22 +559,12 @@ private struct ModelMonitorEventRow: View {
         if let payload = event.payload, let full = event.formattedPayload {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
-            // Exact known-prefix blocks are hidden by default; expansion shows the whole observed payload.
-            let delta = event.appendedText(embeddedJSON: embedded)
-            let collapsed = delta ?? whole
-            let preview = ModelMonitorPreview(collapsed)
-            let hasFullView = preview.isCut || delta != nil
-            if let delta, !expanded {
-                // Empty remainder: the repeated context was all there was to show, so do not imply the request had no new content.
-                let empty = delta.isEmpty
-                Label(empty ? uiText("No new request messages captured") : uiText("New messages in this conversation"), systemImage: "plus.bubble")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Text(expanded ? whole : (preview.isCut ? preview.text : collapsed))
+            let preview = ModelMonitorPreview(whole)
+            Text(expanded ? whole : preview.text)
                 .font(.caption.monospaced()).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 12) {
-                if hasFullView {
+                if preview.isCut {
                     Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", whole.count)) {
                         expanded.toggle()
                     }
