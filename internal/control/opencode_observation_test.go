@@ -114,7 +114,8 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &in); err != nil {
 		t.Fatal(err)
 	}
-	in.CallID, in.Type, in.Text = strings.Repeat("a", 32), "response", "Bearer supersecret "+strings.Repeat("界", 3000)
+	longText := strings.Repeat("界", 20000)
+	in.CallID, in.Type, in.Text = strings.Repeat("a", 32), "response", "Bearer supersecret "+longText
 	post := func() *httptest.ResponseRecorder {
 		b, _ := json.Marshal(in)
 		return request("POST", "session", "runner", b)
@@ -124,11 +125,11 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	}
 	select {
 	case item := <-sub.Events:
-		if item.Event.Component != "opencode_context" || !item.Event.Truncated || bytes.Contains(item.Event.Payload, []byte("supersecret")) {
+		if item.Event.Component != "opencode_context" || item.Event.Truncated || bytes.Contains(item.Event.Payload, []byte("supersecret")) {
 			t.Fatal("invalid output")
 		}
 		var payload map[string]string
-		if json.Unmarshal(item.Event.Payload, &payload) != nil || len(payload) != 1 || len(payload["text"]) > 8192 {
+		if json.Unmarshal(item.Event.Payload, &payload) != nil || len(payload) != 1 || payload["text"] != "[redacted] "+longText {
 			t.Fatal("invalid payload")
 		}
 	default:
@@ -195,5 +196,15 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	}
 	if code := post().Code; code != 409 {
 		t.Fatalf("stale fence: %d", code)
+	}
+}
+
+func TestOpenCodeLegacyRequestMessageValidation(t *testing.T) {
+	content := strings.Repeat("界", 20000)
+	if !matchesOpenCodeText("tool:\n"+content, []modelmonitor.RequestMessage{{Role: "tool", Text: content}}) {
+		t.Fatal("complete large message was rejected")
+	}
+	if matchesOpenCodeText("unknown:\n"+content, []modelmonitor.RequestMessage{{Role: "unknown", Text: content}}) {
+		t.Fatal("unknown role was accepted")
 	}
 }

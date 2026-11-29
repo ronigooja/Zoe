@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import plugin, { bounded, clean, readResponse, requestCapture, requestSpans, requestText, responseText } from "./opencode_context.mjs"
+import plugin, { clean, readResponse, requestCapture, requestSpans, requestText, responseText } from "./opencode_context.mjs"
 
 test("uses the actual request text in order without protocol fields", () => {
   const text = requestText({
@@ -60,50 +60,69 @@ test("derives ordered blocks only from the actual request", () => {
     assert.doesNotMatch(delta.text, /opaque/)
   }
   const image = requestCapture({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] })
-  assert.deepEqual(image, { text: "user:\n[non-text attachment]", incomplete: true })
+  assert.equal(image.text, "user:\n[non-text attachment]")
+  assert.equal(image.incomplete, false)
+  assert.equal(indexed({ messages: [{ role: "user", content: [{ type: "image_url", image_url: "data:opaque" }] }] }).spans, undefined)
 })
 
 function indexed(body, secrets = []) {
   const capture = requestCapture(body)
   const text = clean(capture.text, secrets)
-  const payload = bounded(text)
-  return { ...payload, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, payload, secrets) }
+  return { text, incomplete: capture.incomplete, spans: requestSpans(capture.blocks, text, secrets) }
 }
 
-test("indexes redacted UTF-8 content and the available portion of a truncated tail", () => {
+test("indexes all redacted UTF-8 content beyond prior text limits", () => {
   const result = indexed({ messages: [
     { role: "user", content: "好🙂 Bearer fixture-secret\n\nassistant:\nquoted heading" },
     { role: "assistant", content: "界".repeat(3000) },
   ] })
-  assert.equal(result.truncated, true)
   assert.equal(result.incomplete, false)
   assert.doesNotMatch(result.text, /fixture-secret|\uFFFD/)
   const bytes = new TextEncoder().encode(result.text)
   const contents = result.spans.map(({ start, end }) => new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end)))
-  assert.deepEqual(result.spans.map(({ role, complete }) => [role, complete]), [["user", true], ["assistant", false]])
+  assert.deepEqual(result.spans.map(({ role, complete }) => [role, complete]), [["user", true], ["assistant", true]])
   assert.equal(contents[0], "好🙂 [redacted]\n\nassistant:\nquoted heading")
-  assert.match(contents[1], /^界+$/)
+  assert.equal(contents[1], "界".repeat(3000))
   assert.equal(result.spans[1].end, bytes.length)
 })
 
-test("keeps a complete prefix and preserves an unindexed tail at an exact cut or unsupported block", () => {
-  const messages = [
-    { role: "user", content: "a".repeat(8192 - "user:\n".length - "\n\nassistant:\n".length) },
-    { role: "assistant", content: "界" },
-  ]
-  const exact = indexed({ messages })
-  assert.equal(exact.truncated, true)
-  assert.deepEqual(exact.spans, [{ role: "user", start: 6, end: 8179, complete: true }])
-  assert.equal(exact.text.slice(exact.spans[0].end), "\n\nassistant:\n")
+test("does not index a tool block with an unsupported content part", () => {
   const partial = indexed({ input: [
     { role: "developer", content: "ok" },
     { type: "function_call_output", output: [{ type: "text", text: '{"observed":true}' }, { type: "unsupported" }] },
     { role: "assistant", content: "later" },
   ] })
   assert.equal(partial.incomplete, true)
-  assert.equal(partial.truncated, false)
   assert.deepEqual(partial.spans, [{ role: "developer", start: 11, end: 13, complete: true }])
   assert.equal(partial.text.slice(13), '\n\nTool result:\n{"observed":true}\n\nassistant:\nlater')
+})
+
+test("native reasoning carriers do not mask complete adjacent tool blocks", () => {
+  const result = '{"目录":["好🙂"],"nested":{"ok":true}}'
+  const args = '{"path":"目录","recursive":false}'
+  for (const body of [
+    { messages: [
+      { role: "user", content: "你好" },
+      { role: "assistant", content: null, reasoning_content: "fixture-internal-thought", tool_calls: [
+        { type: "function", id: "call_1", function: { name: "read", arguments: args } },
+      ] },
+      { role: "tool", tool_call_id: "call_1", content: result },
+    ] },
+    { input: [
+      { role: "user", content: "你好" },
+      { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "fixture-encrypted" },
+      { type: "function_call", call_id: "call_1", name: "read", arguments: args },
+      { type: "function_call_output", call_id: "call_1", output: result },
+    ] },
+  ]) {
+    const value = indexed(body)
+    const bytes = new TextEncoder().encode(value.text)
+    assert.equal(value.incomplete, false)
+    assert.doesNotMatch(value.text, /fixture-|call_1|rs_1/)
+    assert.deepEqual(value.spans.map(({ role, start, end, complete }) => [role, new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end)), complete]), [
+      ["user", "你好", true], ["tool_call", "read\n" + args, true], [body.messages ? "tool" : "tool_result", result, true],
+    ])
+  }
 })
 
 test("does not index redaction across a block boundary or displace text with metadata", () => {
@@ -112,10 +131,9 @@ test("does not index redaction across a block boundary or displace text with met
   assert.equal(unsafe.spans, undefined)
 
   const messages = Array.from({ length: 600 }, () => ({ role: "user", content: "a" }))
-  const budgeted = indexed({ messages })
-  assert.equal(budgeted.text, requestText({ messages }))
-  assert.equal(budgeted.truncated, false)
-  assert.ok(budgeted.spans.length > 0 && budgeted.spans.length < messages.length)
+  const result = indexed({ messages })
+  assert.equal(result.text, requestText({ messages }))
+  assert.equal(result.spans.length, messages.length)
 })
 
 test("keeps final Responses output once and marks partial streams", () => {
@@ -129,11 +147,19 @@ test("keeps final Responses output once and marks partial streams", () => {
   assert.deepEqual(capture.result(), { text: "assistant:\none\n\nTool call:\nread\n{}", incomplete: false })
 })
 
-test("redacts credential values before UTF-8 truncation", () => {
-  const payload = bounded(clean('Bearer token123 {"password":"value123"} known-value ' + "好".repeat(3000), ["known-value"]))
-  assert.equal(payload.truncated, true)
-  assert.ok(new TextEncoder().encode(payload.text).length <= 8192)
-  assert.doesNotMatch(payload.text, /token123|value123|known-value|\uFFFD/)
+test("reads beyond the former provider scan limit and distinguishes a failed read", async () => {
+  const text = "界".repeat(180000) + "tail"
+  const body = JSON.stringify({ choices: [{ message: { role: "assistant", content: text } }] })
+  assert.deepEqual(await readResponse(new Response(body), new AbortController().signal), { text: "assistant:\n" + text, incomplete: false })
+  const broken = new Response(new ReadableStream({ start(controller) { controller.error(new Error("broken stream")) } }))
+  assert.deepEqual(await readResponse(broken, new AbortController().signal), { text: "", incomplete: true })
+})
+
+test("redacts credential values throughout a large payload", () => {
+  const full = "好".repeat(3000)
+  const text = clean('Bearer token123 {"password":"value123"} ' + full + " known-value", ["known-value"])
+  assert.ok(text.includes(full))
+  assert.doesNotMatch(text, /token123|value123|known-value|\uFFFD/)
 })
 
 test("HTTP hooks leave the bodies readable and publish one paired call", async () => {
@@ -204,6 +230,36 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.equal(legacyInput.text, input.text)
     assert.equal(legacyInput.request_spans, undefined)
     assert.deepEqual(legacyInput.request_messages, [{ role: "user", text: "question" }])
+
+    supportSpans = true
+    const size = 34
+    count += size * 2
+    const burst = new Promise(resolve => { deliver = resolve })
+    const largeResult = JSON.stringify({ text: "界".repeat(180000) })
+    for (let index = 0; index < size; index++) {
+      const sessionID = `burst-session-${index}`
+      const value = index === 0 ? largeResult : "{}"
+      const frame = JSON.stringify({ type: "response.create", input: [
+        { type: "function_call_output", call_id: "opaque", output: value },
+      ] })
+      assert.equal(hooks.get("experimental.ws.send")({ ...event, sessionID, frame }), undefined)
+    }
+    for (let index = 0; index < size; index++) {
+      const sessionID = `burst-session-${index}`
+      const value = index === 0 ? largeResult : "{}"
+      const frame = JSON.stringify({ type: "response.completed", response: { output: [{ role: "assistant", content: value }] } })
+      assert.equal(hooks.get("experimental.ws.receive")({ ...event, sessionID, frame }), undefined)
+    }
+    const observations = (await Promise.race([burst, new Promise((_, reject) => {
+      clearTimeout(timer)
+      timer = setTimeout(() => reject(new Error("burst observation timed out")), 2000)
+    })])).slice(5)
+    const first = observations.find(body => body.text === "Tool result:\n" + largeResult)
+    assert.ok(first)
+    assert.equal(first.truncated, false)
+    assert.deepEqual(first.request_spans, [{ role: "tool_result", start: 13, end: Buffer.byteLength(first.text), complete: true }])
+    assert.ok(observations.some(body => body.call_id === first.call_id && body.text === "assistant:\n" + largeResult && !body.incomplete && !body.truncated))
+    assert.equal(observations.filter(body => body.type === "response" && body.incomplete).length, 0)
   } finally {
     clearTimeout(timer)
     cleanup?.()
