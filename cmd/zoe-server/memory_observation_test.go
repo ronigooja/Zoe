@@ -48,12 +48,13 @@ func TestMemoryObservationPublishesLargeBatchInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := make([]memoryapi.Observation, count)
+	observedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	for i := range events {
 		kind := "request"
 		if i%2 == 1 {
 			kind = "response"
 		}
-		events[i] = memoryapi.Observation{Component: "memory_ingestion", CallID: fmt.Sprintf("%032x", i/2+1), Type: kind, Payload: payload, ConversationStart: kind == "request"}
+		events[i] = memoryapi.Observation{Component: "memory_ingestion", CallID: fmt.Sprintf("%032x", i/2+1), Time: observedAt, Type: kind, Payload: payload, ConversationStart: kind == "request"}
 	}
 	batch, err := json.Marshal(map[string]any{"events": events, "overflow": false})
 	if err != nil {
@@ -98,7 +99,7 @@ func TestMemoryObservationPublishesLargeBatchInOrder(t *testing.T) {
 		select {
 		case item := <-sub.Events:
 			got := item.Event
-			if item.Gap || got.Truncated || got.Incomplete || got.Component != want.Component || got.CallID != want.CallID || got.Type != want.Type || got.ConversationStart != want.ConversationStart || !bytes.Equal(got.Payload, want.Payload) {
+			if item.Gap || got.Truncated || got.Incomplete || got.Component != want.Component || got.CallID != want.CallID || !got.Time.Equal(want.Time) || got.Type != want.Type || got.ConversationStart != want.ConversationStart || !bytes.Equal(got.Payload, want.Payload) {
 				t.Fatalf("observation %d was not forwarded in full and in order", i)
 			}
 		case <-timeout.C:
