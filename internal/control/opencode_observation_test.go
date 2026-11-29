@@ -5,12 +5,84 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ronigooja/Zoe/contracts"
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 )
+
+func TestOpenCodeObservationMonitorSendsOnlySelectedRequestBody(t *testing.T) {
+	s, base, key := clientSocketFixture(t, nil)
+	const now = "2026-10-24T12:00:00Z"
+	for _, statement := range []string{
+		`INSERT INTO actors(id,subject_id,name,status,created_at) VALUES('fixture-device','fixture-owner','test','approved',?)`,
+		`INSERT INTO tasks(id,title,goal,source,profile_id,status,version,created_at,updated_at,accepted_at,created_by_device_id,command_id,owner_subject_id) VALUES('fixture-task','title','goal','user','worker','active',1,?1,?1,?1,'fixture-device','fixture-command','fixture-owner')`,
+		`INSERT INTO runs(id,task_id,attempt_id,status,desired_control,control_version,fence,runner_id,authorized_device_id,command_id,goal,profile_id,harness,runtime_route_id,model_route_id,role,started_at,runtime_session_id) VALUES('fixture-run','fixture-task','attempt','active','run',1,1,'runner','fixture-device','fixture-command','goal','worker','opencode','runtime','model','worker',?,'session')`,
+	} {
+		if _, err := s.store.DB().Exec(statement, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := dialClientSocket(t, base, key, "")
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
+	if f := readClientSocket(t, c); string(f["type"]) != `"subscribed"` || f["server_request_delta"] != nil {
+		t.Fatal("unexpected monitor acknowledgement")
+	}
+	ingress := func(method string, body []byte) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/", bytes.NewReader(body))
+		r.SetPathValue("session_id", "session")
+		r = r.WithContext(context.WithValue(r.Context(), runnerPrincipalKey{}, contracts.RunnerPrincipal{RunnerID: "runner", Scopes: []string{"runner:control:read"}}))
+		w := httptest.NewRecorder()
+		s.handleOpenCodeObservation(w, r)
+		return w
+	}
+	var in openCodeObservation
+	if w := ingress("GET", nil); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &in) != nil || in.Generation == 0 {
+		t.Fatal("missing observation lease")
+	}
+	in.Type, in.ConversationID = "request", strings.Repeat("a", 64)
+	repeated := "user:\n旧内容 " + strings.Repeat("x", 1800)
+	tail := "Tool result:\n{\"状态\":"
+	for i, tc := range []struct {
+		text, want string
+		truncate   bool
+	}{
+		{repeated, repeated, false},
+		{repeated + "\n\n" + tail, tail, true},
+	} {
+		in.CallID = strings.Repeat("0", 31) + strconv.Itoa(i+1)
+		in.Text, in.Truncated = tc.text, tc.truncate
+		in.RequestSpans = []modelmonitor.RequestSpan{{Role: "user", Start: len("user:\n"), End: len(repeated), Complete: true}}
+		if tc.truncate {
+			in.RequestSpans = append(in.RequestSpans, modelmonitor.RequestSpan{Role: "tool_result", Start: len(repeated) + len("\n\nTool result:\n"), End: len(tc.text)})
+		}
+		body, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := ingress("POST", body); w.Code != 204 {
+			t.Fatalf("observation %d: %d", i+1, w.Code)
+		}
+		f := readClientSocket(t, c)
+		var e struct {
+			modelmonitor.Event
+			Delta json.RawMessage `json:"request_delta"`
+		}
+		var payload map[string]string
+		if string(f["type"]) != `"event"` || string(f["sequence"]) != strconv.Itoa(i+1) || json.Unmarshal(f["event"], &e) != nil ||
+			json.Unmarshal(e.Payload, &payload) != nil || payload["text"] != tc.want || e.Truncated != tc.truncate || len(e.Delta) != 0 || len(e.RequestMessages) != 0 {
+			t.Fatalf("unexpected request body for event %d", i+1)
+		}
+		if tc.truncate {
+			want := modelmonitor.RequestSpan{Role: "tool_result", Start: len("Tool result:\n"), End: len(tail)}
+			if len(e.RequestSpans) != 1 || e.RequestSpans[0] != want || bytes.Contains(f["event"], []byte("旧内容")) {
+				t.Fatal("repeated content leaked or the partial span was not rebased")
+			}
+		}
+	}
+}
 
 func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	s, closeStore := taskEntriesTestServer(t)
