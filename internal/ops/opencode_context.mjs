@@ -93,13 +93,14 @@ function providerSystem(body) {
   const keys = ["system", "systemInstruction", "system_instruction"].filter(key => Object.hasOwn(body, key))
   if (!keys.length) return { present: false }
   if (keys.length !== 1 || body.instructions != null || (keys[0] !== "system" && Array.isArray(body.messages)) ||
-    (keys[0] !== "system_instruction" && body.input != null)) return { present: true }
+    (keys[0] !== "system_instruction" && body.input != null) ||
+    [body.messages, body.input].some(items => Array.isArray(items) && items.some(item => systemRole(item?.role)))) return { present: true }
   const key = keys[0], value = body[key]
   let parts
   if (key === "system_instruction") parts = typeof value === "string" ? [value] : undefined
   else if (key === "system" && typeof value === "string") parts = [value]
   else {
-    const items = key === "system" ? value : object(value) ? value.parts : undefined
+    const items = key === "system" ? value : object(value) && (value.role == null || systemRole(value.role)) ? value.parts : undefined
     if (Array.isArray(items) && items.every(part => object(part) && typeof part.text === "string" &&
       (part.type === undefined || (key === "system" && part.type === "text")))) parts = items.map(part => part.text)
   }

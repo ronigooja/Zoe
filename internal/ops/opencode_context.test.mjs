@@ -125,6 +125,13 @@ test("captures provider system channels without inventing unsupported content", 
     assert.ok(capture.spans.some(span => span.role === "user"))
     assert.ok(!capture.spans.some(span => span.role === "system"))
   }
+  const wrongRole = indexed({ systemInstruction: { role: "user", parts: [{ text: "hidden" }] }, contents: [] }, [], true)
+  assert.equal(wrongRole.incomplete, true)
+  assert.doesNotMatch(wrongRole.text, /hidden/)
+  const mixed = indexed({ system: "ambiguous", messages: [{ role: "developer", content: "visible" }, ...messages] }, [], true)
+  assert.equal(mixed.incomplete, true)
+  assert.equal(mixed.text, "[Model content unavailable]\n\ndeveloper:\nvisible\n\nuser:\n質問")
+  assert.deepEqual(mixed.spans.map(span => span.role), ["developer", "user"])
 })
 
 test("indexes all redacted UTF-8 content beyond prior text limits", () => {
