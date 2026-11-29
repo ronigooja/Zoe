@@ -93,8 +93,8 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
             "model": .string("gpt-fixture"), "options": options, "tools": tools, "extra": .string("x"),
         ])
         let sections = try XCTUnwrap(event.requestSections(embeddedJSON: false))
-        XCTAssertEqual(sections.map(\.title), ["user", "extra", "options", "tools"])
-        XCTAssertEqual(sections.map(\.body), ["hi", "x", "max_tokens: 512", "- name: read"])
+        XCTAssertEqual(sections.map(\.title), ["user", "extra", "tools"])
+        XCTAssertEqual(sections.map(\.body), ["hi", "x", "- name: read"])
         XCTAssertEqual(sections.last?.kind, .field(key: "tools"))
         XCTAssertFalse(sections.contains { $0.body.contains("gpt-fixture") })
     }
@@ -106,6 +106,35 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
 
     func testRequestWithoutTextOrStructureHasNoSections() {
         XCTAssertNil(request("", spans: nil).requestSections(embeddedJSON: false))
+    }
+
+    func testOptionsOnlyDoesNotFallBackToPreview() throws {
+        let event = request("", spans: nil, extra: ["options": options])
+        XCTAssertTrue(event.hasInitialContext)
+        XCTAssertEqual(try XCTUnwrap(event.requestSections(embeddedJSON: false)), [])
+        XCTAssertTrue(event.readableText(embeddedJSON: false).contains("max_tokens"))
+    }
+
+    func testLegacyFunctionsAndModernToolsRemainSeparate() throws {
+        let definitions: JSONValue = .array([.object(["name": .string("read")]), .object(["name": .string("read")])])
+        let event = request("", spans: nil, extra: ["tools": tools, "options": .object([
+            "functions": definitions, "max_tokens": .integer(512),
+        ])])
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: false))
+        XCTAssertEqual(sections.map(\.title), ["tools"])
+        XCTAssertEqual(sections[0].children.map(\.title), ["tools", "functions"])
+        XCTAssertEqual(sections[0].children[0].children.map(\.title), ["read"])
+        XCTAssertEqual(sections[0].children[1].children.map(\.title), ["read", "read"])
+        XCTAssertEqual(sections[0].children[1].children.map(\.id), [0, 1])
+        XCTAssertEqual(sections[0].toolDefinitionCount, 3)
+        XCTAssertFalse(sections[0].body.contains("max_tokens"))
+    }
+
+    func testLegacyFunctionsOnlyAreNamedUnderTools() throws {
+        let event = request("", spans: nil, extra: ["options": .object(["functions": tools])])
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: false))
+        XCTAssertEqual(sections.map(\.title), ["tools"])
+        XCTAssertEqual(sections[0].children.map(\.title), ["read"])
     }
 
     func testOtherComponentsAndResponsesHaveNoSections() {

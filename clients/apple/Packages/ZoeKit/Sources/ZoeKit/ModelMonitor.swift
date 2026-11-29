@@ -92,6 +92,17 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     public var body: String { content.rendered }
     public let children: [ModelMonitorRequestSection]
     public var byteCount: Int { content.byteCount }
+    public var toolDefinitionCount: Int? {
+        guard kind == .field(key: "tools"), case let .field(value, _) = content else { return nil }
+        if case let .array(definitions) = value { return definitions.count }
+        if case let .object(groups) = value, groups["tools"] != nil, groups["functions"] != nil {
+            return children.compactMap { child in
+                if case let .field(.array(definitions), _) = child.content { return definitions.count }
+                return nil
+            }.reduce(0, +)
+        }
+        return nil
+    }
     private let content: Content
 
     fileprivate init(id: Int, kind: Kind, title: String, content: Content, children: [ModelMonitorRequestSection]) {
@@ -212,13 +223,26 @@ public struct ModelMonitorEvent: Equatable, Sendable {
             drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
                                                    content: .field(value, embeddedJSON: embeddedJSON && !literal)))
         }
-        let structure = object.filter { Self.requestStructureKeys.contains($0.key) }
+        let structure = object.filter { Self.requestStructureKeys.contains($0.key) && $0.key != "options" && $0.key != "tools" }
         for (key, value) in structure.sorted(by: { $0.key < $1.key }) {
             drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
-                                                    content: .field(value, embeddedJSON: embeddedJSON),
-                                                    children: key == "tools" ? Self.toolDrafts(value, embeddedJSON: embeddedJSON) : []))
+                                                    content: .field(value, embeddedJSON: embeddedJSON)))
         }
-        guard !drafts.isEmpty else { return nil }
+        let tools = object["tools"]
+        let functions: JSONValue?
+        if case let .object(options)? = object["options"] { functions = options["functions"] } else { functions = nil }
+        if let tools, let functions {
+            let children = [("tools", tools), ("functions", functions)].map { key, value in
+                ModelMonitorRequestDraft(kind: .field(key: key), title: key, content: .field(value, embeddedJSON: embeddedJSON),
+                                         children: Self.toolDrafts(value, embeddedJSON: embeddedJSON))
+            }
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: "tools"), title: "tools",
+                                                  content: .field(.object(["tools": tools, "functions": functions]), embeddedJSON: embeddedJSON), children: children))
+        } else if let value = tools ?? functions {
+            drafts.append(ModelMonitorRequestDraft(kind: .field(key: "tools"), title: "tools",
+                                                  content: .field(value, embeddedJSON: embeddedJSON),
+                                                  children: Self.toolDrafts(value, embeddedJSON: embeddedJSON)))
+        }
         return drafts.enumerated().map { index, draft in
             draft.section(id: index)
         }

@@ -636,8 +636,7 @@ private struct ModelMonitorEventRow: View {
 
 private struct InitialContextGroups: View {
     private struct SectionKey: Hashable {
-        let group: Int
-        let child: Int?
+        let path: [Int]
     }
 
     let sections: [ModelMonitorRequestSection]
@@ -651,10 +650,12 @@ private struct InitialContextGroups: View {
         VStack(alignment: .leading, spacing: 6) {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(sections) { section in
-                    if case .message(role: "user", complete: _) = section.kind {
-                        InlineUserMessage(section: section, title: title(section, nested: false))
+                    if case .message = section.kind {
+                        InlineRequestMessage(section: section, title: title(section, nested: false))
+                    } else if case .unindexed = section.kind {
+                        bodyText(section.body)
                     } else {
-                        group(section)
+                        group(section, path: [section.id], depth: 0)
                     }
                 }
             }
@@ -673,36 +674,29 @@ private struct InitialContextGroups: View {
     }
 
     private var allKeys: [SectionKey] {
-        sections.flatMap { section -> [SectionKey] in
-            if case .message(role: "user", complete: _) = section.kind { return [] }
-            return [SectionKey(group: section.id, child: nil)] + section.children.map { SectionKey(group: section.id, child: $0.id) }
+        func keys(_ section: ModelMonitorRequestSection, path: [Int]) -> [SectionKey] {
+            [SectionKey(path: path)] + section.children.flatMap { keys($0, path: path + [$0.id]) }
+        }
+        return sections.flatMap { section -> [SectionKey] in
+            guard case .field = section.kind else { return [] }
+            return keys(section, path: [section.id])
         }
     }
 
-    @ViewBuilder private func group(_ section: ModelMonitorRequestSection) -> some View {
-        let key = SectionKey(group: section.id, child: nil)
-        VStack(alignment: .leading, spacing: 4) {
-            disclosure(key, title: title(section, nested: false), detail: sizeLabel(section), indent: 0)
+    private func group(_ section: ModelMonitorRequestSection, path: [Int], depth: Int) -> AnyView {
+        let key = SectionKey(path: path)
+        return AnyView(VStack(alignment: .leading, spacing: 4) {
+            disclosure(key, title: title(section, nested: depth > 0), detail: sizeLabel(section), indent: CGFloat(depth * 16))
             if opened.contains(key) {
                 if section.children.isEmpty {
-                    bodyText(section.body).padding(.leading, 16)
+                    bodyText(section.body).padding(.leading, CGFloat((depth + 1) * 16))
                 } else {
                     ForEach(section.children) { child in
-                        nested(child, group: section.id)
+                        group(child, path: path + [child.id], depth: depth + 1)
                     }
                 }
             }
-        }
-    }
-
-    @ViewBuilder private func nested(_ child: ModelMonitorRequestSection, group: Int) -> some View {
-        let key = SectionKey(group: group, child: child.id)
-        VStack(alignment: .leading, spacing: 4) {
-            disclosure(key, title: title(child, nested: true), detail: sizeLabel(child), indent: 16)
-            if opened.contains(key) {
-                bodyText(child.body).padding(.leading, 32)
-            }
-        }
+        })
     }
 
     private func disclosure(_ key: SectionKey, title: String, detail: String, indent: CGFloat) -> some View {
@@ -731,8 +725,7 @@ private struct InitialContextGroups: View {
     }
 
     private func sizeLabel(_ section: ModelMonitorRequestSection) -> String {
-        if section.kind == .field(key: "tools") {
-            let count = section.children.count
+        if let count = section.toolDefinitionCount {
             return count == 1 ? uiText("1 tool") : uiFormat("%d tools", count)
         }
         let bytes = ByteCountFormatter.string(fromByteCount: Int64(section.byteCount), countStyle: .file)
@@ -784,7 +777,7 @@ private struct InitialContextGroups: View {
     }
 }
 
-private struct InlineUserMessage: View {
+private struct InlineRequestMessage: View {
     let section: ModelMonitorRequestSection
     let title: String
     @State private var expanded = false
