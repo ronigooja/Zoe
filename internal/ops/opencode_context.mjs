@@ -293,8 +293,6 @@ export async function readResponse(response, signal) {
 
 const id = () => randomBytes(16).toString("hex")
 const socketKey = event => JSON.stringify([event.sessionID, event.kind, event.model.providerID, event.model.id])
-// The native hooks identify the primary conversation, but not its first send
-// or which auxiliary sends are retries of the same auxiliary request.
 const conversationID = (session, kind) => kind === "primary" ? createHash("sha256").update(session).digest("hex") : undefined
 
 export default {
@@ -310,6 +308,7 @@ export default {
     const http = new WeakMap()
     const sockets = new Map()
     const leases = new Map()
+    const primarySends = new Set()
     const uploads = new Map()
     const uploadFailures = new Map()
     let failureReport
@@ -344,8 +343,8 @@ export default {
       const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
         if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
         const value = await response.json()
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans } = value
-        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: supports_request_spans === true } : undefined
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_fresh_model_conversation } = value
+        return generation && boot && run_id && attempt_id && fence ? { fields: { generation, boot, run_id, attempt_id, fence }, conversationMetadata: conversation_metadata === true, requestSpans: supports_request_spans === true, freshConversation: supports_fresh_model_conversation === true } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
       return pending
@@ -375,6 +374,7 @@ export default {
         if (call.conversation) body.conversation_id = call.conversation
         if (incomplete) body.incomplete = true
       }
+      if (type === "request" && call.firstPrimary && call.lease.freshConversation) body.first_primary_send = true
       if (call.lease.requestSpans && type === "request" && blocks) {
         const spans = requestSpans(blocks, text, secrets)
         if (spans) body.request_spans = spans
@@ -384,8 +384,13 @@ export default {
       }
       upload(call.session, body)
     }
-    function startCall(session, kind, lease) {
-      return { id: id(), lease, session, conversation: conversationID(session, kind) }
+    function firstPrimarySend(session, kind) {
+      if (kind !== "primary" || primarySends.has(session)) return false
+      primarySends.add(session)
+      return true
+    }
+    function startCall(session, kind, lease, firstPrimary) {
+      return { id: id(), lease, session, conversation: conversationID(session, kind), firstPrimary }
     }
     function publishRequest(call, captured) {
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks)
@@ -393,13 +398,14 @@ export default {
     await ctx.session.hook("http.request", event => {
       try {
         const { request, sessionID } = event
+        const firstPrimary = firstPrimarySend(sessionID, event.kind)
         let stream
         try { stream = request.clone().body } catch {}
         const signal = AbortSignal.any([stop.signal, request.signal])
         const ready = Promise.resolve().then(async () => {
           const active = await lease(sessionID)
           if (!active) { void stream?.cancel().catch(() => {}); return }
-          const call = startCall(sessionID, event.kind, active)
+          const call = startCall(sessionID, event.kind, active, firstPrimary)
           let body = "", value
           try {
             const complete = stream && await readBody(stream, signal, text => { body += text }, true)
@@ -441,9 +447,10 @@ export default {
         if (previous) { finishSocket(previous, true); sockets.delete(key) }
         const frame = event.frame
         const session = event.sessionID
+        const firstPrimary = firstPrimarySend(session, event.kind)
         const ready = lease(session).then(active => {
           if (!active) return
-          const call = startCall(session, event.kind, active)
+          const call = startCall(session, event.kind, active, firstPrimary)
           let value
           try { value = requestCapture(JSON.parse(frame)) } catch {}
           publishRequest(call, value)
@@ -465,6 +472,6 @@ export default {
         finishSocket(call, false)
       } catch {}
     })
-    return () => { stop.abort(); uploads.clear(); leases.clear(); sockets.clear(); reportFailures() }
+    return () => { stop.abort(); uploads.clear(); leases.clear(); sockets.clear(); primarySends.clear(); reportFailures() }
   },
 }

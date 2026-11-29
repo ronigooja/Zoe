@@ -173,10 +173,10 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     process.env.ZOE_OPENCODE_OBSERVATION_URL = "https://example.invalid"
     process.env.ZOE_RUNNER_TOKEN_FILE = token
     const hooks = new Map(), sent = []
-    let deliver, count = 2, supportSpans = true
+    let deliver, count = 2, supportSpans = true, supportFresh = true
     const result = new Promise(resolve => { deliver = resolve })
     globalThis.fetch = async (_url, options) => {
-      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}) })
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, ...(supportSpans ? { supports_request_spans: true } : {}), ...(supportFresh ? { supports_fresh_model_conversation: true } : {}) })
       sent.push(JSON.parse(options.body))
       if (sent.length === count) deliver([...sent])
       return new Response(null, { status: 204 })
@@ -195,6 +195,8 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.match(input.conversation_id, /^[a-f0-9]{64}$/)
     assert.equal(input.conversation_id, reply.conversation_id)
     assert.equal(input.conversation_start, undefined)
+    assert.equal(input.first_primary_send, true)
+    assert.equal(reply.first_primary_send, undefined)
     assert.deepEqual(input.request_spans, [{ role: "user", start: 6, end: 14, complete: true }])
     assert.equal(input.request_messages, undefined)
     assert.equal(reply.request_spans, undefined)
@@ -211,6 +213,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
       timer = setTimeout(() => reject(new Error("continuation timed out")), 2000)
     })])
     assert.equal(delta.conversation_id, input.conversation_id)
+    assert.equal(delta.first_primary_send, undefined)
     assert.equal(delta.call_id, deltaReply.call_id)
     assert.notEqual(delta.call_id, input.call_id)
     assert.equal(delta.incomplete, true)
@@ -220,6 +223,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.doesNotMatch(delta.text, /res_fixture/)
 
     supportSpans = false
+    supportFresh = false
     count = 5
     const legacy = new Promise(resolve => { deliver = resolve })
     hooks.get("experimental.ws.send")({ ...event, sessionID: "old-server-session", frame: JSON.stringify({ input: "question" }) })
@@ -229,9 +233,11 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     })])
     assert.equal(legacyInput.text, input.text)
     assert.equal(legacyInput.request_spans, undefined)
+    assert.equal(legacyInput.first_primary_send, undefined)
     assert.deepEqual(legacyInput.request_messages, [{ role: "user", text: "question" }])
 
     supportSpans = true
+    supportFresh = true
     const size = 34
     count += size * 2
     const burst = new Promise(resolve => { deliver = resolve })
