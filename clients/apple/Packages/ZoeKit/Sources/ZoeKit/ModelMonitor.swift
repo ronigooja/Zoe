@@ -77,19 +77,34 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
     public let kind: Kind
     public let title: String
     public var body: String { content.rendered }
+    public let children: [ModelMonitorRequestSection]
+    public var byteCount: Int {
+        if case .group = content { return children.reduce(0) { $0 + $1.byteCount } }
+        return content.byteCount
+    }
     private let content: Content
 
-    fileprivate init(id: Int, kind: Kind, title: String, content: Content) {
+    fileprivate init(id: Int, kind: Kind, title: String, content: Content, children: [ModelMonitorRequestSection]) {
         self.id = id
         self.kind = kind
         self.title = title
         self.content = content
+        self.children = children
     }
 
     fileprivate enum Content: Equatable, Sendable {
         case literal(String)
         case message(String, role: String, complete: Bool, embeddedJSON: Bool)
         case field(JSONValue, embeddedJSON: Bool)
+        case group
+
+        var byteCount: Int {
+            switch self {
+            case let .literal(text), let .message(text, _, _, _): text.utf8.count
+            case let .field(value, _): (try? JSONEncoder().encode(value).count) ?? 0
+            case .group: 0
+            }
+        }
 
         var rendered: String {
             switch self {
@@ -98,6 +113,7 @@ public struct ModelMonitorRequestSection: Identifiable, Equatable, Sendable {
                 ModelMonitorPayloadText.renderBlock(role, text, complete: complete, embeddedJSON: embeddedJSON)
             case let .field(value, embeddedJSON):
                 ModelMonitorPayloadText.render(value, embeddedJSON: embeddedJSON)
+            case .group: ""
             }
         }
     }
@@ -107,6 +123,12 @@ private struct ModelMonitorRequestDraft {
     let kind: ModelMonitorRequestSection.Kind
     let title: String
     let content: ModelMonitorRequestSection.Content
+    var children: [ModelMonitorRequestDraft] = []
+
+    func section(id: Int) -> ModelMonitorRequestSection {
+        ModelMonitorRequestSection(id: id, kind: kind, title: title, content: content,
+                                   children: children.enumerated().map { $0.element.section(id: $0.offset) })
+    }
 }
 
 public struct ModelMonitorEvent: Equatable, Sendable {
@@ -156,12 +178,17 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         return body.isEmpty ? rendered : body + "\n\n" + rendered
     }
 
+    public var hasInitialContext: Bool {
+        guard requestContext, conversationStart, case let .object(object)? = payload else { return false }
+        return object.contains { key, value in key != "model" && !(key == "text" && value == .string("")) }
+    }
+
     public func requestSections(embeddedJSON: Bool) -> [ModelMonitorRequestSection]? {
-        guard requestContext, case let .object(object)? = payload else { return nil }
+        guard hasInitialContext, case let .object(object)? = payload else { return nil }
         let literal = truncated || incomplete
         var drafts: [ModelMonitorRequestDraft] = []
         if let text = payloadText, !text.isEmpty {
-            drafts += Self.textDrafts(text, spans: requestSpans, embeddedJSON: embeddedJSON)
+            drafts += Self.groupInstructions(Self.textDrafts(text, spans: requestSpans, embeddedJSON: embeddedJSON))
         }
         let fields = object.filter { key, _ in !Self.requestMetadataKeys.contains(key) && !(key == "text" && payloadText != nil) }
         for (key, value) in fields.sorted(by: { $0.key < $1.key }) {
@@ -171,11 +198,49 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         let structure = object.filter { Self.requestStructureKeys.contains($0.key) }
         for (key, value) in structure.sorted(by: { $0.key < $1.key }) {
             drafts.append(ModelMonitorRequestDraft(kind: .field(key: key), title: key,
-                                                   content: .field(value, embeddedJSON: embeddedJSON)))
+                                                    content: .field(value, embeddedJSON: embeddedJSON),
+                                                    children: key == "tools" ? Self.toolDrafts(value, embeddedJSON: embeddedJSON) : []))
         }
         guard !drafts.isEmpty else { return nil }
         return drafts.enumerated().map { index, draft in
-            ModelMonitorRequestSection(id: index, kind: draft.kind, title: draft.title, content: draft.content)
+            draft.section(id: index)
+        }
+    }
+
+    private static func groupInstructions(_ drafts: [ModelMonitorRequestDraft]) -> [ModelMonitorRequestDraft] {
+        var result: [ModelMonitorRequestDraft] = []
+        var instructions: [ModelMonitorRequestDraft] = []
+        func flush() {
+            guard !instructions.isEmpty else { return }
+            result.append(ModelMonitorRequestDraft(kind: .field(key: "instructions"), title: "instructions",
+                                                    content: .group, children: instructions))
+            instructions.removeAll()
+        }
+        for draft in drafts {
+            if case let .message(role, _) = draft.kind, role == "system" || role == "developer" {
+                instructions.append(draft)
+            } else {
+                flush()
+                result.append(draft)
+            }
+        }
+        flush()
+        return result
+    }
+
+    private static func toolDrafts(_ value: JSONValue, embeddedJSON: Bool) -> [ModelMonitorRequestDraft] {
+        guard case let .array(tools) = value else { return [] }
+        return tools.enumerated().map { index, tool in
+            var name: String?
+            if case let .object(fields) = tool {
+                name = nonEmptyString(fields["name"])
+                for key in ["function", "custom"] where name == nil {
+                    if case let .object(definition)? = fields[key] { name = nonEmptyString(definition["name"]) }
+                }
+                name = name ?? nonEmptyString(fields["server_label"]) ?? nonEmptyString(fields["type"])
+            }
+            let title = name ?? "#\(index + 1)"
+            return ModelMonitorRequestDraft(kind: .field(key: title), title: title, content: .field(tool, embeddedJSON: embeddedJSON))
         }
     }
 

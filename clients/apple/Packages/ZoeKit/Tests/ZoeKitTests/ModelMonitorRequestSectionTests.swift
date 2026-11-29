@@ -30,11 +30,12 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
     }
 
     private func request(_ text: String, spans: [ModelMonitorSpan]?, truncated: Bool = false, extra: [String: JSONValue] = [:],
-                         component: String = "opencode_context", kind: ModelMonitorEventKind = .request) -> ModelMonitorEvent {
+                         component: String = "opencode_context", kind: ModelMonitorEventKind = .request,
+                         conversationStart: Bool = true) -> ModelMonitorEvent {
         var payload = extra
         payload["text"] = .string(text)
         return ModelMonitorEvent(component: component, callID: "sections", time: nil, kind: kind, payload: .object(payload),
-                                 truncated: truncated, conversationID: "conv", requestSpans: spans)
+                                 truncated: truncated, conversationID: "conv", conversationStart: conversationStart, requestSpans: spans)
     }
 
     func testVerifiedBlocksBecomeSectionsAndGapsStayLiteral() throws {
@@ -109,5 +110,41 @@ final class ModelMonitorRequestSectionTests: XCTestCase {
     func testOtherComponentsAndResponsesHaveNoSections() {
         XCTAssertNil(request("user:\nhi", spans: nil, component: "worker").requestSections(embeddedJSON: false))
         XCTAssertNil(request("user:\nhi", spans: nil, kind: .response).requestSections(embeddedJSON: false))
+    }
+
+    func testUnverifiedStartUsesRegularPreview() {
+        let event = request("user:\nhi", spans: nil, conversationStart: false)
+        XCTAssertFalse(event.hasInitialContext)
+        XCTAssertNil(event.requestSections(embeddedJSON: false))
+        XCTAssertTrue(event.readableText(embeddedJSON: false).contains("hi"))
+    }
+
+    func testInitialContextGroupsVerifiedInstructionsAndNamesToolDefinitions() throws {
+        let built = compose([
+            .block(role: "system", content: "你好", complete: true),
+            .literal("\n\n"),
+            .block(role: "developer", content: "developer text", complete: true),
+            .literal("\n\n"),
+            .block(role: "user", content: "request", complete: true),
+        ])
+        let event = request(built.text, spans: built.spans, extra: ["tools": .array([
+            .object(["type": .string("function"), "function": .object(["name": .string("code_mode")])]),
+            .object(["type": .string("mcp"), "server_label": .string("remote")]),
+        ])])
+        XCTAssertTrue(event.hasInitialContext)
+        let sections = try XCTUnwrap(event.requestSections(embeddedJSON: true))
+        XCTAssertEqual(sections.map(\.title), ["instructions", "user", "tools"])
+        XCTAssertEqual(sections[0].children.map(\.title), ["system", "developer"])
+        XCTAssertEqual(sections[0].children[0].byteCount, 6)
+        XCTAssertEqual(sections[2].children.map(\.title), ["code_mode", "remote"])
+        XCTAssertTrue(sections[2].children[0].body.contains("code_mode"))
+        XCTAssertEqual(sections[1].body, "request")
+    }
+
+    func testUnverifiedInstructionsAreNotAssignedASource() throws {
+        let text = "system:\nnot an indexed instruction"
+        let sections = try XCTUnwrap(request(text, spans: nil).requestSections(embeddedJSON: true))
+        XCTAssertEqual(sections.map(\.kind), [.unindexed])
+        XCTAssertEqual(sections.map(\.body), [text])
     }
 }

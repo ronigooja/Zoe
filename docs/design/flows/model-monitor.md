@@ -63,7 +63,7 @@ Recall appears in Overview and its own tab. Its request and reply use the same c
 
 Payload display is readable text, not a copy format. Quotes, newlines, and literal backslashes in prose are preserved. Show valid JSON objects and arrays as structure, including independently recognizable JSON within OpenCode message and tool text. Do not reinterpret malformed fragments or ordinary prose. Expand reveals the same received body; copy uses that payload.
 
-OpenCode request cards show collapsed sections for verified message and tool spans, tool definitions or changes, and generation parameters. Each section can be opened independently, with controls to expand or collapse all sections. Unindexed text stays literal in its original position without inferred boundaries. This presentation does not change the copied payload or the local snapshot.
+Only the OpenCode request marked as a verified conversation start offers an initial-context entry, which opens a separate scrollable preview with collapsed groups and independently expandable items for verified instruction blocks and named tool definitions. Unindexed text stays literal in its original position without inferred boundaries or source labels. Subsequent requests and requests with an unknown start use the regular payload preview. This presentation does not change the copied payload or the local snapshot.
 
 ## Persistence and idempotency
 
