@@ -322,32 +322,22 @@ func TestEvents(t *testing.T) {
 	}
 }
 
-func TestPermissionAndFormListReplyShapes(t *testing.T) {
-	var replied bool
+func TestFormListOnlyRecognizesTheClarificationAdapter(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/session/s/permission":
-			json.NewEncoder(w).Encode(map[string]any{"data": []PermissionRequest{{ID: "p1", SessionID: "s", Action: "write", Resources: []string{"x"}, Metadata: map[string]any{"k": "v"}}}})
-		case "/api/session/s/form":
-			json.NewEncoder(w).Encode(map[string]any{"data": []FormRequest{{ID: "f1", SessionID: "s", Title: "Questions", Fields: []map[string]any{{"key": "q0"}}}}})
-		case "/api/session/s/permission/p1/reply":
-			var b map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			replied = b["decision"] == "once"
+		if r.URL.Path != "/api/session/s/form" {
+			t.Errorf("unexpected path %s", r.URL.Path)
 		}
+		field := []map[string]any{{"key": "answer", "type": "string"}}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []FormRequest{
+			{ID: "frm_native", SessionID: "s", Title: "Web search", Fields: field},
+			{ID: "frm_clarify", SessionID: "s", Title: "Which year?", Metadata: map[string]any{"origin": "zoe.task_clarification"}, Fields: field},
+		}})
 	}))
 	defer s.Close()
 	c, _ := New(Config{BaseURL: s.URL, Password: "p"})
-	permissions, err := c.PendingPermissions(context.Background(), "s")
-	if err != nil || len(permissions) != 1 || permissions[0].Action != "write" {
-		t.Fatalf("permissions=%+v err=%v", permissions, err)
-	}
 	forms, err := c.PendingForms(context.Background(), "s")
-	if err != nil || len(forms) != 1 || forms[0].Title != "Questions" {
+	if err != nil || len(forms) != 2 || forms[0].IsTaskClarification() || !forms[1].IsTaskClarification() {
 		t.Fatalf("forms=%+v err=%v", forms, err)
-	}
-	if err := c.ReplyPermission(context.Background(), "s", "p1", PermissionOnce, ""); err != nil || !replied {
-		t.Fatalf("reply err=%v replied=%v", err, replied)
 	}
 }
 
@@ -380,6 +370,7 @@ func TestPendingRuntimeListsRequireAnExplicitArray(t *testing.T) {
 		{"missing list", `{}`, false},
 		{"null list", `{"data":null}`, false},
 		{"no content", "", false},
+		{"wrong session", `{"data":[{"id":"frm_other","sessionID":"other","title":"Other","fields":[]}]}`, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,9 +382,6 @@ func TestPendingRuntimeListsRequireAnExplicitArray(t *testing.T) {
 			}))
 			defer s.Close()
 			c, _ := New(Config{BaseURL: s.URL, Password: "p"})
-			if _, err := c.PendingPermissions(t.Context(), "s"); (err == nil) != test.good {
-				t.Fatalf("permission list error = %v", err)
-			}
 			if _, err := c.PendingForms(t.Context(), "s"); (err == nil) != test.good {
 				t.Fatalf("form list error = %v", err)
 			}

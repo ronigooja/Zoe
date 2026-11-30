@@ -16,7 +16,7 @@ func (s *Server) ExpireRuntimeActions(ctx context.Context, now time.Time) error 
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.task_id,a.run_id,a.kind,a.question FROM pending_runtime_actions a JOIN runs r ON r.id=a.run_id WHERE a.decision='' AND a.expires_at<=? AND r.status IN ('dispatching','active','uncertain')`, now.UTC().Format(time.RFC3339Nano))
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.task_id,a.run_id,a.kind,a.question FROM pending_runtime_actions a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=a.task_id WHERE a.kind='worker_question' AND a.decision='' AND a.expires_at<=? AND r.status IN ('dispatching','active','uncertain') AND (a.runtime_session_id='' OR (a.runtime_session_id=r.runtime_session_id AND t.interaction_run_id=r.id AND t.interaction_action_digest=a.action_digest))`, now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -39,9 +39,6 @@ func (s *Server) ExpireRuntimeActions(ctx context.Context, now time.Time) error 
 	}
 	for _, a := range actions {
 		decision := "expired"
-		if a.kind == "permission_requested" {
-			decision = "reject"
-		}
 		result, err := tx.ExecContext(ctx, `UPDATE pending_runtime_actions SET decision=? WHERE id=? AND decision=''`, decision, a.id)
 		if err != nil {
 			return err
@@ -55,10 +52,6 @@ func (s *Server) ExpireRuntimeActions(ctx context.Context, now time.Time) error 
 		}
 		state := "awaiting_message"
 		expiredKind := "question"
-		if a.kind == "permission_requested" {
-			state = "explicit_confirmation"
-			expiredKind = "permission"
-		}
 		if _, err = tx.ExecContext(ctx, `UPDATE runs SET desired_control='stop',control_version=control_version+CASE WHEN desired_control='stop' THEN 0 ELSE 1 END WHERE id=? AND status IN ('dispatching','active','uncertain')`, a.run); err != nil {
 			return err
 		}

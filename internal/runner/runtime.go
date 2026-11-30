@@ -65,12 +65,10 @@ type RotationRecovery interface {
 type RotationSummarizer interface {
 	Summarize(context.Context, string, string) (string, error)
 }
-type PendingRequests interface {
-	PendingPermissions(context.Context, RuntimeBinding) ([]opencode.PermissionRequest, error)
+
+// PendingForms returns a non-nil empty list for a confirmed absence of forms.
+type PendingForms interface {
 	PendingForms(context.Context, RuntimeBinding) ([]opencode.FormRequest, error)
-}
-type PermissionReply interface {
-	ReplyPermission(context.Context, RuntimeBinding, string, opencode.PermissionDecision, string) error
 }
 type FormReply interface {
 	ReplyForm(context.Context, RuntimeBinding, string, map[string]any) error
@@ -232,26 +230,12 @@ func (r OpenCodeRuntime) Messages(ctx context.Context, b RuntimeBinding) ([]open
 	}
 	return c.Messages(ctx, b.SessionID)
 }
-func (r OpenCodeRuntime) PendingPermissions(ctx context.Context, b RuntimeBinding) ([]opencode.PermissionRequest, error) {
-	c, e := r.client()
-	if e != nil {
-		return nil, e
-	}
-	return c.PendingPermissions(ctx, b.SessionID)
-}
 func (r OpenCodeRuntime) PendingForms(ctx context.Context, b RuntimeBinding) ([]opencode.FormRequest, error) {
 	c, e := r.client()
 	if e != nil {
 		return nil, e
 	}
 	return c.PendingForms(ctx, b.SessionID)
-}
-func (r OpenCodeRuntime) ReplyPermission(ctx context.Context, b RuntimeBinding, requestID string, decision opencode.PermissionDecision, message string) error {
-	c, e := r.client()
-	if e != nil {
-		return e
-	}
-	return c.ReplyPermission(ctx, b.SessionID, requestID, decision, message)
 }
 func (r OpenCodeRuntime) ReplyForm(ctx context.Context, b RuntimeBinding, formID string, answer map[string]any) error {
 	c, e := r.client()

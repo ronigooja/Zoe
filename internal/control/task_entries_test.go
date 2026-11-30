@@ -300,7 +300,7 @@ func TestAmbiguousConfirmationIsRetainedButDoesNotAuthorize(t *testing.T) {
 	if _, err := server.store.DB().Exec(`UPDATE tasks SET status='waiting',interaction_state='explicit_confirmation',interaction_scope='delete:project',interaction_run_id='run-1',interaction_action_digest='digest-1',interaction_expires_at=?,interaction_expected_version=1 WHERE id='entries-task'`, expires); err != nil {
 		t.Fatal(err)
 	}
-	seedWaitingAppendRun(t, server, "permission_requested")
+	seedWaitingAppendRun(t, server, "worker_question")
 	result, events, err := appendTaskMessageForTest(t, server, "entries-task", "可以", 1)
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +331,7 @@ func TestExplicitConfirmationAppendDoesNotAnswerOrAuthorize(t *testing.T) {
 	if _, err := server.store.DB().Exec(`UPDATE tasks SET status='waiting',interaction_state='explicit_confirmation',interaction_scope='delete:project',interaction_run_id='run-1',interaction_action_digest='digest-1',interaction_expires_at=?,interaction_expected_version=1 WHERE id='entries-task'`, expires); err != nil {
 		t.Fatal(err)
 	}
-	seedWaitingAppendRun(t, server, "permission_requested")
+	seedWaitingAppendRun(t, server, "worker_question")
 	result, _, err := appendTaskMessageForTest(t, server, "entries-task", "confirm", 1)
 	if err != nil {
 		t.Fatal(err)

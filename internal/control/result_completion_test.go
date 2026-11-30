@@ -13,7 +13,7 @@ import (
 )
 
 func TestRuntimeResultCompletion(t *testing.T) {
-	for _, scenario := range []string{"normal", "worker_question", "permission_requested", "drained_question", "drained_permission", "drained_answer_race", "failure", "stop", "rollback"} {
+	for _, scenario := range []string{"normal", "worker_question", "permission_not_accepted", "drained_question", "drained_answer_race", "wrong_result", "rotated_result", "failure", "stop", "rollback"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, closeStore := budgetTestServer(t, contracts.RunBudgetSnapshot{})
 			defer closeStore()
@@ -28,10 +28,17 @@ func TestRuntimeResultCompletion(t *testing.T) {
 			observe := func(kind string, result json.RawMessage) *httptest.ResponseRecorder {
 				obs := contracts.RunnerObservation{ObservationID: kind, RunID: "budget-run", AttemptID: "budget-attempt", Fence: 91, Kind: kind, Result: result, RuntimeSessionID: "session"}
 				if kind == "runtime_terminated" {
-					obs.TerminationProof = &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: "session", CleanupComplete: true, VerifiedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-					if scenario == "drained_question" || scenario == "drained_permission" || scenario == "drained_answer_race" {
+					if scenario == "rotated_result" {
+						obs.RuntimeSessionID = "replacement"
+					}
+					obs.TerminationProof = &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: obs.RuntimeSessionID, CleanupComplete: true, VerifiedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+					if scenario == "drained_question" || scenario == "drained_answer_race" || scenario == "wrong_result" || scenario == "rotated_result" {
 						obs.Error = "completed"
 						obs.TerminationProof.RuntimeRequestsDrained = true
+						obs.TerminationProof.ResultObservationID = "result"
+						if scenario == "wrong_result" {
+							obs.TerminationProof.ResultObservationID = "unrelated"
+						}
 					}
 				}
 				body, _ := json.Marshal(obs)
@@ -49,25 +56,21 @@ func TestRuntimeResultCompletion(t *testing.T) {
 					t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 				}
 			}
-			check(observe("result", json.RawMessage(`{"assistant_output":"Done."}`)))
 			wantTask, wantRun, wantInteraction := "complete", "verified", "none"
 			switch scenario {
-			case "worker_question", "permission_requested":
+			case "worker_question":
 				check(observe(scenario, json.RawMessage(`{"request_id":"pending","question":"Which one?","action":"edit"}`)))
 				wantTask, wantRun, wantInteraction = "awaiting_user", "stopped", "awaiting_message"
-				if scenario == "permission_requested" {
-					wantInteraction = "explicit_confirmation"
+			case "permission_not_accepted":
+				if w := observe("permission_requested", json.RawMessage(`{"request_id":"pending","action":"shell"}`)); w.Code != 400 {
+					t.Fatalf("permission request accepted: %d %s", w.Code, w.Body.String())
 				}
 			case "drained_answer_race":
 				check(observe("worker_question", json.RawMessage(`{"request_id":"pending","question":"Which one?"}`)))
 				exec(`UPDATE pending_runtime_actions SET decision='answer' WHERE request_id='pending'; UPDATE tasks SET interaction_state='none'`)
 				wantTask, wantRun = "paused", "stopped"
-			case "drained_question", "drained_permission":
-				kind := "worker_question"
-				if scenario == "drained_permission" {
-					kind = "permission_requested"
-				}
-				check(observe(kind, json.RawMessage(`{"request_id":"pending","question":"Which one?","action":"edit"}`)))
+			case "drained_question":
+				check(observe("worker_question", json.RawMessage(`{"request_id":"pending","question":"Which one?"}`)))
 				exec(`INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'not-sent',id,'user_message','one',created_by_device_id,created_at FROM tasks;
 INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'unconfirmed',id,'user_message','two',created_by_device_id,created_at FROM tasks;
 INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) SELECT 'delivered',id,'user_message','three',created_by_device_id,created_at FROM tasks;
@@ -82,7 +85,6 @@ INSERT INTO run_entry_deliveries(run_id,entry_id,delivered_at) VALUES('budget-ru
 					t.Fatal(err)
 				}
 			case "failure":
-				check(observe("failure", json.RawMessage(`{"assistant_output":"Partial."}`)))
 				wantTask, wantRun = "failed", "failed"
 			case "stop":
 				exec(`UPDATE runs SET desired_control='stop'`)
@@ -91,7 +93,20 @@ INSERT INTO run_entry_deliveries(run_id,entry_id,delivered_at) VALUES('budget-ru
 				exec(`CREATE TRIGGER reject_completion BEFORE INSERT ON events WHEN NEW.event_type='task.result_decided' BEGIN SELECT RAISE(ABORT,'test rollback'); END`)
 				wantTask, wantRun = "active", "active"
 			}
+			check(observe("result", json.RawMessage(`{"assistant_output":"Done."}`)))
+			if scenario == "failure" {
+				check(observe("failure", json.RawMessage(`{"assistant_output":"Partial."}`)))
+			}
+			if scenario == "rotated_result" {
+				exec(`UPDATE runs SET runtime_session_id='replacement'`)
+			}
 			w := observe("runtime_terminated", nil)
+			if scenario == "wrong_result" || scenario == "rotated_result" {
+				if w.Code != 409 {
+					t.Fatalf("unbound completion accepted: %d %s", w.Code, w.Body.String())
+				}
+				return
+			}
 			if scenario == "rollback" {
 				if w.Code == 200 {
 					t.Fatal("expected rollback")
@@ -118,7 +133,7 @@ INSERT INTO run_entry_deliveries(run_id,entry_id,delivered_at) VALUES('budget-ru
 			if (task == "complete" && decisions != 1) || (task != "complete" && decisions != 0) {
 				t.Fatalf("decisions=%d", decisions)
 			}
-			if scenario == "drained_question" || scenario == "drained_permission" {
+			if scenario == "drained_question" {
 				var decision, result string
 				if err := s.store.DB().QueryRow(`SELECT a.decision,t.result FROM pending_runtime_actions a JOIN tasks t ON t.id=a.task_id WHERE a.request_id='pending'`).Scan(&decision, &result); err != nil || decision != "runtime_closed" || result != "Done." {
 					t.Fatalf("closed request=%q result=%q err=%v", decision, result, err)

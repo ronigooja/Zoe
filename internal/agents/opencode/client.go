@@ -130,14 +130,6 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type PermissionRequest struct {
-	ID        string         `json:"id"`
-	SessionID string         `json:"sessionID"`
-	Action    string         `json:"action"`
-	Resources []string       `json:"resources"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
-	Message   string         `json:"message,omitempty"`
-}
 type FormRequest struct {
 	ID        string           `json:"id"`
 	SessionID string           `json:"sessionID"`
@@ -145,13 +137,12 @@ type FormRequest struct {
 	Metadata  map[string]any   `json:"metadata,omitempty"`
 	Fields    []map[string]any `json:"fields"`
 }
-type PermissionDecision string
 
-const (
-	PermissionOnce   PermissionDecision = "once"
-	PermissionAlways PermissionDecision = "always"
-	PermissionReject PermissionDecision = "reject"
-)
+// IsTaskClarification recognizes forms emitted by Zoe's narrowing clarification
+// adapter. Neither arbitrary runtime forms nor tool permission requests qualify.
+func (f FormRequest) IsTaskClarification() bool {
+	return f.ID != "" && f.Metadata["origin"] == "zoe.task_clarification" && len(f.Fields) == 1 && f.Fields[0]["key"] == "answer" && f.Fields[0]["type"] == "string"
+}
 
 type Event struct {
 	Type       string          `json:"type"`
@@ -350,24 +341,6 @@ func ToolSteps(messages []Message) int64 {
 	}
 	return steps
 }
-func (c *Client) PendingPermissions(ctx context.Context, id string) ([]PermissionRequest, error) {
-	var out struct {
-		Data []PermissionRequest `json:"data"`
-	}
-	_, err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(id)+"/permission", nil, &out)
-	if err == nil && out.Data == nil {
-		err = errors.New("OpenCode permission response did not contain a request list")
-	}
-	return out.Data, err
-}
-func (c *Client) ReplyPermission(ctx context.Context, sessionID, requestID string, decision PermissionDecision, message string) error {
-	body, err := json.Marshal(map[string]any{"decision": decision, "message": message})
-	if err != nil {
-		return err
-	}
-	_, err = c.do(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/permission/"+url.PathEscape(requestID)+"/reply", body, nil)
-	return err
-}
 func (c *Client) PendingForms(ctx context.Context, id string) ([]FormRequest, error) {
 	var out struct {
 		Data []FormRequest `json:"data"`
@@ -375,6 +348,11 @@ func (c *Client) PendingForms(ctx context.Context, id string) ([]FormRequest, er
 	_, err := c.do(ctx, http.MethodGet, "/api/session/"+url.PathEscape(id)+"/form", nil, &out)
 	if err == nil && out.Data == nil {
 		err = errors.New("OpenCode form response did not contain a request list")
+	}
+	for _, f := range out.Data {
+		if err == nil && (f.SessionID != id || f.ID == "") {
+			err = errors.New("OpenCode form response did not match the requested session")
+		}
 	}
 	return out.Data, err
 }

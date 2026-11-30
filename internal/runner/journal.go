@@ -78,6 +78,7 @@ type JournalEntry struct {
 	InstanceID            string
 	Epoch                 int64
 	Phase                 string
+	WaitingRequestID      string
 	Updated               time.Time
 	RotationSummary       string
 	RotationCount         int
@@ -95,7 +96,7 @@ type QueuedObservation struct {
 // acknowledged rows. Recovery uses this durable history to reconstruct
 // session transitions when an older runner recorded only progress events.
 func (j *Journal) ObservationHistory(ctx context.Context, runID string) ([]QueuedObservation, error) {
-	rows, err := j.db.QueryContext(ctx, `SELECT run_id,body FROM journal_observations WHERE run_id=? ORDER BY created_at,observation_id`, runID)
+	rows, err := j.db.QueryContext(ctx, `SELECT run_id,body FROM journal_observations WHERE run_id=? ORDER BY rowid`, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -236,6 +237,8 @@ CREATE TABLE IF NOT EXISTS journal_deployments (
 		{"rotation_old_session", "TEXT NOT NULL DEFAULT ''"},
 		{"rotation_new_session", "TEXT NOT NULL DEFAULT ''"},
 		{"prior_session_tool_steps", "INTEGER NOT NULL DEFAULT 0"},
+		{"waiting_request_id", "TEXT NOT NULL DEFAULT ''"},
+		{"completion_json", "BLOB"},
 	} {
 		if err := ensureJournalColumn(ctx, db, column.name, column.definition); err != nil {
 			_ = db.Close()
@@ -486,7 +489,7 @@ func (j *Journal) Entry(ctx context.Context, runID string) (JournalEntry, bool, 
 	var claimJSON, specJSON []byte
 	var entry JournalEntry
 	var updated string
-	err := j.db.QueryRowContext(ctx, `SELECT claim_json,runtime_spec_json,runtime_session_id,runtime_container_id,runtime_password,instance_id,instance_epoch,phase,updated_at,rotation_summary,rotation_count,rotation_old_session,rotation_new_session,prior_session_tool_steps FROM journal_runs WHERE run_id=?`, runID).Scan(&claimJSON, &specJSON, &entry.Session, &entry.Container, &entry.Password, &entry.InstanceID, &entry.Epoch, &entry.Phase, &updated, &entry.RotationSummary, &entry.RotationCount, &entry.RotationOldSession, &entry.RotationNewSession, &entry.PriorSessionToolSteps)
+	err := j.db.QueryRowContext(ctx, `SELECT claim_json,runtime_spec_json,runtime_session_id,runtime_container_id,runtime_password,instance_id,instance_epoch,phase,updated_at,rotation_summary,rotation_count,rotation_old_session,rotation_new_session,prior_session_tool_steps,waiting_request_id FROM journal_runs WHERE run_id=?`, runID).Scan(&claimJSON, &specJSON, &entry.Session, &entry.Container, &entry.Password, &entry.InstanceID, &entry.Epoch, &entry.Phase, &updated, &entry.RotationSummary, &entry.RotationCount, &entry.RotationOldSession, &entry.RotationNewSession, &entry.PriorSessionToolSteps, &entry.WaitingRequestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return JournalEntry{}, false, nil
 	}
@@ -520,7 +523,7 @@ func (j *Journal) BeginRotation(ctx context.Context, runID, attemptID string, fe
 }
 
 func (j *Journal) SetRotationSession(ctx context.Context, runID, attemptID string, fence uint64, session, phase string) error {
-	result, err := j.db.ExecContext(ctx, `UPDATE journal_runs SET phase=?,rotation_new_session=?,runtime_session_id=?,updated_at=? WHERE run_id=? AND attempt_id=? AND fence=?`, phase, session, session, time.Now().UTC().Format(time.RFC3339Nano), runID, attemptID, fence)
+	result, err := j.db.ExecContext(ctx, `UPDATE journal_runs SET phase=?,rotation_new_session=?,runtime_session_id=?,waiting_request_id='',updated_at=? WHERE run_id=? AND attempt_id=? AND fence=?`, phase, session, session, time.Now().UTC().Format(time.RFC3339Nano), runID, attemptID, fence)
 	if err != nil {
 		return err
 	}
@@ -571,7 +574,7 @@ func (j *Journal) SetInstance(ctx context.Context, runID, attemptID string, fenc
 }
 
 func (j *Journal) SetSession(ctx context.Context, runID, attemptID string, fence uint64, session, phase string) error {
-	result, err := j.db.ExecContext(ctx, `UPDATE journal_runs SET runtime_session_id=?,phase=?,updated_at=? WHERE run_id=? AND attempt_id=? AND fence=?`, session, phase, time.Now().UTC().Format(time.RFC3339Nano), runID, attemptID, fence)
+	result, err := j.db.ExecContext(ctx, `UPDATE journal_runs SET runtime_session_id=?,phase=?,waiting_request_id='',updated_at=? WHERE run_id=? AND attempt_id=? AND fence=?`, session, phase, time.Now().UTC().Format(time.RFC3339Nano), runID, attemptID, fence)
 	if err != nil {
 		return err
 	}
@@ -654,7 +657,7 @@ func (j *Journal) ObservationExists(ctx context.Context, id string) (bool, bool,
 }
 
 func (j *Journal) PendingObservations(ctx context.Context, runID string) ([]QueuedObservation, error) {
-	rows, err := j.db.QueryContext(ctx, `SELECT run_id,body FROM journal_observations WHERE run_id=? AND acknowledged_at IS NULL ORDER BY created_at,observation_id`, runID)
+	rows, err := j.db.QueryContext(ctx, `SELECT run_id,body FROM journal_observations WHERE run_id=? AND acknowledged_at IS NULL ORDER BY rowid`, runID)
 	if err != nil {
 		return nil, err
 	}

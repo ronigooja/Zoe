@@ -55,6 +55,11 @@ session or generation.
 
 For initial, resume and rotation prompts, remove `Do not delegate or perform external irreversible changes.` Workers use available tools and subagents as needed: simple work is performed directly; independent substantial parts are delegated. This removes a blanket prohibition, not existing task authority or effect-recovery boundaries. Do not add new policy gates.
 
+Worker clarification uses the Zoe clarification tool for missing task information.
+Relay only its session-bound, marked free-text form. Native or unrecognized forms
+and tool permission requests are not Zoe questions. Track each clarification by
+its request identity; a replacement question is not the previous wait.
+
 ### Transcript ingest
 
 | Endpoint | Request | Committed response |
@@ -90,10 +95,11 @@ identity reused with different text), and `413 transcript_too_large`. Other
   transcript row exists but the delegation row does not, insert the delegation
   row in the same transaction. Content-hash and revision checks stay server-side.
 - New admission: task/run linkage and claim fence; initial goal is delivered once.
-- Append/answer: stable entry identity and per-run delivery record. Initial/resume/rotation prompts mark included entries delivered.
+- Append/answer: stable entry identity and per-run delivery record. Selecting
+  entries for an initial, resume or rotation prompt does not deliver them.
 - While a runtime request is pending, ordinary additions may queue behind it;
   they do not authorize or answer it. The Runner records a send checkpoint
-  before steering and a delivery receipt after acceptance.
+  before prompting or steering and a delivery receipt after acceptance.
 - Continue: new task identity plus durable prior-task relation/context and provenance.
 - Runner: claim/version/session fences and entry delivery checkpoints survive recovery/rotation.
 
@@ -119,16 +125,16 @@ identity reused with different text), and `413 transcript_too_large`. Other
   or modify a task, or send a reply.
 - New admission: rollback leaves no partial admission/link.
 - Append/answer: retry reconciles admission/delivery identity; stale questions cannot receive answers.
-- A successful OpenCode outcome can close unanswered requests only when the
-  Runner has read both request lists on the bound session after completion and
-  before cleanup. Failed reads retry; they do not establish absence. Close the
-  matching requests and finalize the task result in one transaction. A request
-  disappearing is not proof of answer delivery or permission approval. If an
-  answer was accepted but its delivery is unconfirmed, pause without replay.
+- A successful OpenCode outcome can close unanswered clarifications only when a
+  successful form-list read on the bound session finds no Zoe clarification.
+  Failed reads do not establish absence. Journal the exact result and drain decision before cleanup;
+  on recovery finish that cleanup without accepting another steer. Close scoped
+  requests and finalize the matching result in one transaction. If an answer was
+  accepted but its delivery is unconfirmed, pause without replay.
 - On terminal runs, additions without a receipt are reported as not sent or
   delivery unconfirmed, based on the send checkpoint, and are not automatically
-  replayed. Reject new additions with no execution path; never implicitly
-  admit another task or run.
+  replayed or passed as continuation instructions. Reject new additions with no
+  execution path; never implicitly admit another task or run.
 - Continue: missing/stale source facts re-evaluate selection; no text-based substitute admission.
 - Runner: preserve accepted inputs and uncertain external-effect handling on restart; no duplicate goal/addition replay.
 

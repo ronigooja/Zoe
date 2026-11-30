@@ -6,6 +6,12 @@ import (
 )
 
 func RegisterCoreMigrations(s *Store) error {
+	if err := s.RegisterMigration(Migration{Namespace: "core", Version: 19, Name: "run_initial_prompt_snapshot", Up: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TABLE run_initial_entries(run_id TEXT NOT NULL REFERENCES runs(id), entry_id TEXT NOT NULL REFERENCES task_entries(id), PRIMARY KEY(run_id,entry_id));`)
+		return err
+	}}); err != nil {
+		return err
+	}
 	if err := s.RegisterMigration(Migration{Namespace: "core", Version: 18, Name: "run_append_outcomes", Up: func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `CREATE TABLE run_append_outcomes (
 run_id TEXT NOT NULL REFERENCES runs(id), entry_id TEXT NOT NULL REFERENCES task_entries(id),
@@ -446,6 +452,14 @@ CREATE TABLE pending_runtime_actions (
  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), run_id TEXT NOT NULL REFERENCES runs(id), fence INTEGER NOT NULL, request_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', resources_json BLOB NOT NULL DEFAULT '[]', question TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '', action_digest TEXT NOT NULL, expires_at TEXT NOT NULL, decision TEXT NOT NULL DEFAULT '', authorization_used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
  UNIQUE(run_id,request_id)
 );`)
+		return err
+	}}); err != nil {
+		return err
+	}
+	if err := s.RegisterMigration(Migration{Namespace: "runtime_waiting", Version: 801, Name: "worker_question_session", Up: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE pending_runtime_actions ADD COLUMN runtime_session_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE pending_runtime_actions DROP COLUMN action;
+ALTER TABLE pending_runtime_actions DROP COLUMN resources_json;`)
 		return err
 	}}); err != nil {
 		return err

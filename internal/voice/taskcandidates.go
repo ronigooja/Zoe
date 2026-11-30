@@ -155,10 +155,11 @@ ORDER BY p.created_at,p.id`, c.id, owner, stamp(now))
 		if err != nil {
 			return nil, err
 		}
-		rows, err := q.QueryContext(ctx, `SELECT coalesce(content,'') FROM task_entries
-WHERE task_id=? AND kind='user_message'
-AND julianday(created_at)>julianday(?) AND julianday(created_at)<=julianday(?)
-ORDER BY julianday(created_at),id`, c.id, c.CreatedAt, stamp(now))
+		rows, err := q.QueryContext(ctx, `SELECT coalesce(content,'') FROM task_entries e
+ WHERE task_id=? AND kind='user_message'
+ AND julianday(created_at)>julianday(?) AND julianday(created_at)<=julianday(?)
+ AND NOT EXISTS(SELECT 1 FROM run_append_outcomes o WHERE o.entry_id=e.id AND o.status IN ('not_sent','unconfirmed'))
+ ORDER BY julianday(created_at),id`, c.id, c.CreatedAt, stamp(now))
 		if err != nil {
 			return nil, err
 		}

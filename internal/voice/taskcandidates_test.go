@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ronigooja/Zoe/contracts"
 )
 
 func candidateSeed(t *testing.T, db *sql.DB, now time.Time, seed rosterSeed, title string) {
@@ -22,6 +24,30 @@ func candidateRequests(got []taskCandidate) []string {
 		out = append(out, c.Goal)
 	}
 	return out
+}
+
+func TestUndeliveredAppendIsNotContinuationInput(t *testing.T) {
+	db, svc, now := rosterFixture(t)
+	candidateSeed(t, db, now, rosterSeed{id: "prior", status: "complete"}, "prior budget task")
+	rosterExec(t, db, `INSERT INTO runs(id,task_id,attempt_id,status,fence,authorized_device_id,command_id,goal,profile_id,harness,runtime_route_id,model_route_id,role,started_at) VALUES('run','prior','attempt','stopped',1,'device-owner','cmd-prior','goal','worker','opencode','runtime','model','worker',?)`, now.Add(-time.Hour).Format(time.RFC3339Nano))
+	for _, id := range []string{"delivered", "missing", "uncertain"} {
+		rosterExec(t, db, `INSERT INTO task_entries(id,task_id,kind,content,author_device_id,created_at) VALUES(?,'prior','user_message',?,'device-owner',?)`, id, id, now.Add(-time.Minute).Format(time.RFC3339Nano))
+	}
+	rosterExec(t, db, `INSERT INTO run_append_outcomes(run_id,entry_id,status) VALUES('run','missing','not_sent'),('run','uncertain','unconfirmed')`)
+	ctx := t.Context()
+	candidates, err := svc.taskCandidates(ctx, db, "owner", "prior budget", now, 8)
+	if err != nil || len(candidates) != 1 || !reflect.DeepEqual(candidates[0].Additions, []string{"delivered"}) {
+		t.Fatalf("candidate additions=%v err=%v", candidates, err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	prior, _, err := readPriorTaskContext(ctx, tx, contracts.Principal{SubjectID: "owner"}, "prior", "current")
+	if err != nil || !reflect.DeepEqual(prior.Additions, []string{"delivered"}) {
+		t.Fatalf("continuation context=%v err=%v", prior, err)
+	}
 }
 
 func TestCandidatesTermsAndWildcardEscaping(t *testing.T) {

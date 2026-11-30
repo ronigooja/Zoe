@@ -37,6 +37,7 @@ type runtimeFake struct {
 	live                        map[string]bool
 	liveAtBoundary              []string
 	createErr                   error
+	onTerminate                 func(RuntimeBinding) error
 	promptErr                   error
 	messageErrors               int
 	messageBindings             []string
@@ -44,16 +45,13 @@ type runtimeFake struct {
 	result                      opencode.Message
 	messages                    []opencode.Message
 	rotationMessages            []opencode.Message
-	pendingPermissions          []opencode.PermissionRequest
 	pendingForms                []opencode.FormRequest
 	formsReplied                []string
 	formAnswers                 []map[string]any
-	permissionsReplied          []string
 	onStatus                    func()
 	contextWindow               int64
 	contextWindowErr            error
 	contextWindowCalls          int32
-	permissionPoll              func(RuntimeBinding) ([]opencode.PermissionRequest, error)
 	formPoll                    func(RuntimeBinding) ([]opencode.FormRequest, error)
 }
 
@@ -68,15 +66,12 @@ func (f *runtimeFake) ContextWindow(context.Context, string) (int64, error) {
 	return 20, nil
 }
 
-func (f *runtimeFake) PendingPermissions(_ context.Context, b RuntimeBinding) ([]opencode.PermissionRequest, error) {
-	if f.permissionPoll != nil {
-		return f.permissionPoll(b)
-	}
-	return f.pendingPermissions, nil
-}
 func (f *runtimeFake) PendingForms(_ context.Context, b RuntimeBinding) ([]opencode.FormRequest, error) {
 	if f.formPoll != nil {
 		return f.formPoll(b)
+	}
+	if f.pendingForms == nil {
+		return []opencode.FormRequest{}, nil
 	}
 	return f.pendingForms, nil
 }
@@ -87,11 +82,8 @@ func (f *runtimeFake) ReplyForm(_ context.Context, _ RuntimeBinding, formID stri
 	f.done = true
 	return nil
 }
-func (f *runtimeFake) ReplyPermission(_ context.Context, _ RuntimeBinding, requestID string, _ opencode.PermissionDecision, _ string) error {
-	f.permissionsReplied = append(f.permissionsReplied, requestID)
-	f.pendingPermissions = nil
-	f.done = true
-	return nil
+func clarificationForm(id, question string) opencode.FormRequest {
+	return opencode.FormRequest{ID: id, Title: question, Metadata: map[string]any{"origin": "zoe.task_clarification"}, Fields: []map[string]any{{"key": "answer", "type": "string", "description": question}}}
 }
 
 func (f *runtimeFake) Create(_ context.Context, spec RuntimeSpec) (RuntimeBinding, error) {
@@ -153,6 +145,11 @@ func (f *runtimeFake) Messages(_ context.Context, b RuntimeBinding) ([]opencode.
 func (f *runtimeFake) Abort(context.Context, RuntimeBinding) error { f.aborts++; return nil }
 func (f *runtimeFake) Terminate(_ context.Context, b RuntimeBinding) (string, error) {
 	f.terminates++
+	if f.onTerminate != nil {
+		if err := f.onTerminate(b); err != nil {
+			return "", err
+		}
+	}
 	if f.live != nil {
 		f.live[b.SessionID] = false
 	}
@@ -272,7 +269,7 @@ func TestRuntimeProcessUsesHostSessionInterruptionProof(t *testing.T) {
 	}
 	last := c.observations[len(c.observations)-1]
 	bound := c.observations[1]
-	if last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained || last.TerminationProof.Method != "session_interrupted" || last.TerminationProof.Source != "runner_host_session" || last.TerminationProof.RuntimeSessionID != "session" || last.TerminationProof.RuntimeContainerID != "" {
+	if last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained || last.TerminationProof.ResultObservationID != c.observations[2].ObservationID || last.TerminationProof.Method != "session_interrupted" || last.TerminationProof.Source != "runner_host_session" || last.TerminationProof.RuntimeSessionID != "session" || last.TerminationProof.RuntimeContainerID != "" {
 		t.Fatalf("termination proof=%+v", last.TerminationProof)
 	}
 	if bound.RuntimeSessionID != "session" || bound.RuntimeContainerID != "" || len(bound.ExternalEffects) != 1 || bound.ExternalEffects[0].Kind != "runtime_create" || bound.ExternalEffects[0].Status != "created" {
@@ -284,14 +281,14 @@ func TestRuntimeProcessUsesHostSessionInterruptionProof(t *testing.T) {
 }
 
 func TestCompletionRetriesUnknownOrRacingRequests(t *testing.T) {
-	for _, scenario := range []string{"permission error", "form error", "permission arrives", "form arrives"} {
+	for _, scenario := range []string{"form error", "missing form list", "untrusted form arrives", "trusted form arrives"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := &runtimeFake{done: true}
 			f.result.Info.Role = "assistant"
 			f.result.Info.Time.Completed = 1
 			f.result.Info.Finish = "stop"
 			c := &controlFake{}
-			permissionCalls, formCalls := 0, 0
+			formCalls := 0
 			check := func(b RuntimeBinding) {
 				if b.SessionID != "session" || f.terminates != 0 {
 					t.Fatalf("poll binding=%+v terminates=%d", b, f.terminates)
@@ -302,19 +299,6 @@ func TestCompletionRetriesUnknownOrRacingRequests(t *testing.T) {
 					}
 				}
 			}
-			f.permissionPoll = func(b RuntimeBinding) ([]opencode.PermissionRequest, error) {
-				check(b)
-				permissionCalls++
-				if permissionCalls == 2 {
-					switch scenario {
-					case "permission error":
-						return nil, errors.New("unknown")
-					case "permission arrives":
-						return []opencode.PermissionRequest{{ID: "late"}}, nil
-					}
-				}
-				return nil, nil
-			}
 			f.formPoll = func(b RuntimeBinding) ([]opencode.FormRequest, error) {
 				check(b)
 				formCalls++
@@ -322,25 +306,40 @@ func TestCompletionRetriesUnknownOrRacingRequests(t *testing.T) {
 					switch scenario {
 					case "form error":
 						return nil, errors.New("unknown")
-					case "form arrives":
+					case "missing form list":
+						return nil, nil
+					case "untrusted form arrives":
 						return []opencode.FormRequest{{ID: "late"}}, nil
+					case "trusted form arrives":
+						return []opencode.FormRequest{clarificationForm("late", "What?")}, nil
 					}
 				}
-				return nil, nil
+				if formCalls == 3 && scenario == "trusted form arrives" {
+					return []opencode.FormRequest{clarificationForm("late", "What?")}, nil
+				}
+				return []opencode.FormRequest{}, nil
 			}
 			e := &Engine{Control: c, Runtime: f, Journal: openTestJournal(t), Routes: map[string]Route{"profile": {ProfileID: "profile", Harness: "opencode", IsolationPolicy: OpenCodeWorkspaceWritePolicy, Model: "model"}}, PollInterval: time.Millisecond}
 			if err := e.Process(context.Background(), testClaim()); err != nil {
 				t.Fatal(err)
 			}
-			if permissionCalls < 4 || formCalls < 4 || f.terminates != 1 {
-				t.Fatalf("polls=%d,%d terminates=%d", permissionCalls, formCalls, f.terminates)
+			minPolls := 4
+			if scenario == "untrusted form arrives" {
+				minPolls = 2
+			}
+			if formCalls < minPolls || (scenario == "untrusted form arrives" && formCalls != 2) || f.terminates != 1 {
+				t.Fatalf("form polls=%d terminates=%d", formCalls, f.terminates)
 			}
 			counts := map[string]int{}
 			for _, o := range c.observations {
 				counts[o.Kind]++
 			}
 			last := c.observations[len(c.observations)-1]
-			if counts["result"] != 1 || counts["runtime_terminated"] != 1 || last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained {
+			wantQuestions := 0
+			if scenario == "trusted form arrives" {
+				wantQuestions = 1
+			}
+			if counts["worker_question"] != wantQuestions || counts["result"] != 1 || counts["runtime_terminated"] != 1 || last.TerminationProof == nil || !last.TerminationProof.RuntimeRequestsDrained {
 				t.Fatalf("observations=%+v", c.observations)
 			}
 		})
@@ -443,13 +442,6 @@ func TestObservationEmittersReplayStoredBodyAfterRestart(t *testing.T) {
 	assertReplay("session_rotated",
 		func(e *Engine) error { return e.emitSessionRotated(ctx, c, "session-a", "session-b", 1) },
 		func(e *Engine) error { return e.emitSessionRotated(ctx, c, "session-a", "session-b", 1) })
-	assertReplay("pending",
-		func(e *Engine) error {
-			return e.emitPending(ctx, c, "waiting_question", map[string]any{"question": "continue?"})
-		},
-		func(e *Engine) error {
-			return e.emitPending(ctx, c, "waiting_question", map[string]any{"question": "continue?"})
-		})
 	assertReplay("emit",
 		func(e *Engine) error { return e.emit(ctx, c, "result", "runtime", "done", nil, nil) },
 		func(e *Engine) error { return e.emit(ctx, c, "result", "runtime", "done", nil, nil) })
@@ -514,7 +506,6 @@ func TestMonitorJournalReadFailureDoesNotTerminate(t *testing.T) {
 	f := &runtimeFake{done: true, messages: completedToolRun(1), onStatus: func() { _ = j.db.Close() }}
 	c := &controlFake{}
 	engine := testEngine(t, f, c, j)
-	engine.Runtime = struct{ Runtime }{f}
 	if err := engine.monitor(testContext(t), claim, RuntimeBinding{SessionID: "session"}); err == nil {
 		t.Fatal("monitor did not return the journal read failure")
 	}
@@ -914,37 +905,11 @@ func TestWaitingQuestionOverBudgetDoesNotRotate(t *testing.T) {
 	f.done = false
 	f.live = map[string]bool{"session": true}
 	f.messages = []opencode.Message{assistantUsage(20, 0, 0, 0)}
-	f.pendingForms = []opencode.FormRequest{{ID: "q", Title: "question"}}
+	f.pendingForms = []opencode.FormRequest{clarificationForm("q", "question")}
 	cntl := &controlFake{}
 	reported := make(chan struct{})
 	cntl.onObserve = func(o contracts.RunnerObservation) {
 		if o.Kind == "worker_question" {
-			close(reported)
-		}
-	}
-	e := testEngine(t, f, cntl, openTestJournal(t))
-	e.Limits = withLimit(t, e.Limits, "runner_context_max_tokens", 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { <-reported; cancel() }()
-	if err := e.Process(ctx, testClaim()); err == nil {
-		t.Fatal("waiting run completed")
-	}
-	if f.creates != 1 || len(liveSessions(f)) != 1 {
-		t.Fatalf("creates=%d live=%v", f.creates, liveSessions(f))
-	}
-}
-
-func TestWaitingPermissionOverBudgetDoesNotRotate(t *testing.T) {
-	f := completingRuntimeFake()
-	f.done = false
-	f.live = map[string]bool{"session": true}
-	f.messages = []opencode.Message{assistantUsage(20, 0, 0, 0)}
-	f.pendingPermissions = []opencode.PermissionRequest{{ID: "p", Action: "write"}}
-	cntl := &controlFake{}
-	reported := make(chan struct{})
-	cntl.onObserve = func(o contracts.RunnerObservation) {
-		if o.Kind == "permission_requested" {
 			close(reported)
 		}
 	}
@@ -1184,25 +1149,6 @@ func TestToolEvidenceClassifiesCallsAndStaysUnverified(t *testing.T) {
 	}
 }
 
-func TestPendingPermissionIsReportedWithoutLocalReply(t *testing.T) {
-	f := completingRuntimeFake()
-	f.done = false
-	f.pendingPermissions = []opencode.PermissionRequest{{ID: "p1", Action: "write", Resources: []string{"x"}}}
-	c := &controlFake{}
-	j := openTestJournal(t)
-	e := testEngine(t, f, c, j)
-	e.Control = struct {
-		*controlFake
-		*authorizationFake
-	}{c, &authorizationFake{decision: "once", request: "p1"}}
-	if err := e.Process(testContext(t), testClaim()); err != nil {
-		t.Fatal(err)
-	}
-	if f.prompts != 1 || len(f.permissionsReplied) != 1 || kinds(c) != "dispatch_started,dispatch_bound,permission_requested,result,runtime_terminated" {
-		t.Fatalf("prompts=%d observations=%s", f.prompts, kinds(c))
-	}
-}
-
 type authorizationFake struct {
 	calls    int
 	decision string
@@ -1211,10 +1157,10 @@ type authorizationFake struct {
 
 func (f *authorizationFake) RuntimeAuthorization(_ context.Context, runID, _ string, fence uint64) (*contracts.RuntimeAuthorization, error) {
 	f.calls++
-	if f.decision == "" || f.calls == 1 {
+	if f.decision == "" {
 		return nil, nil
 	}
-	canonical, _ := json.Marshal(map[string]any{"run_id": runID, "request_id": f.request, "action": "", "resources": []string{}, "question": "What?"})
+	canonical, _ := json.Marshal(map[string]any{"run_id": runID, "request_id": f.request, "question": "What?"})
 	return &contracts.RuntimeAuthorization{EntryID: "accepted-answer", QuestionID: "server-question", RunID: runID, Fence: fence, ActionDigest: fmt.Sprintf("%x", sha256.Sum256(canonical)), RequestID: f.request, Decision: f.decision, Message: "answer"}, nil
 }
 
@@ -1225,7 +1171,7 @@ func (f *controlFake) AcknowledgeEntry(context.Context, string, contracts.EntryD
 func TestWorkerQuestionAnswerUsesSameSessionFormReply(t *testing.T) {
 	f := completingRuntimeFake()
 	f.done = false
-	f.pendingForms = []opencode.FormRequest{{ID: "form-1", Title: "Questions", Fields: []map[string]any{{"key": "real-key", "description": "What?"}}}}
+	f.pendingForms = []opencode.FormRequest{clarificationForm("form-1", "What?")}
 	c := &controlFake{}
 	j := openTestJournal(t)
 	claim := testClaim()
@@ -1241,7 +1187,7 @@ func TestWorkerQuestionAnswerUsesSameSessionFormReply(t *testing.T) {
 	f.result.Info.Role = "assistant"
 	f.result.Info.Time.Completed = 1
 	f.result.Info.Finish = "stop"
-	if len(f.formsReplied) != 1 || f.formsReplied[0] != "form-1" || f.formAnswers[0]["real-key"] != "answer" {
+	if len(f.formsReplied) != 1 || f.formsReplied[0] != "form-1" || f.formAnswers[0]["answer"] != "answer" || auth.calls != 1 {
 		t.Fatalf("form replies=%v answers=%v", f.formsReplied, f.formAnswers)
 	}
 }

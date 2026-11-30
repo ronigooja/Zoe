@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/ronigooja/Zoe/internal/agents/opencode"
@@ -40,5 +41,53 @@ func TestOpenCodeRuntimeCreateUsesDefaultPermissions(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestOpenCodeRuntimeCompletionChecksNativeFormsWithoutToolPermissions(t *testing.T) {
+	var calls []string
+	var mu sync.Mutex
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " " + r.URL.Path
+		mu.Lock()
+		calls = append(calls, call)
+		mu.Unlock()
+		var data any
+		switch call {
+		case "POST /api/session":
+			data = opencode.Session{ID: "session"}
+		case "POST /api/session/session/prompt", "POST /api/session/session/interrupt":
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case "GET /api/session/active":
+			data = map[string]any{}
+		case "GET /api/session/session/message":
+			data = completedToolRun(0)
+		case "GET /api/session/session/form":
+			data = []opencode.FormRequest{}
+		default:
+			t.Errorf("unexpected runtime call %s", call)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer s.Close()
+	c := &controlFake{}
+	e := testEngine(t, nil, c, openTestJournal(t))
+	e.Runtime = OpenCodeRuntime{BaseURL: s.URL, Password: "password"}
+	if err := e.Process(testContext(t), testClaim()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	formCalls := 0
+	for _, call := range calls {
+		if call == "GET /api/session/session/form" {
+			formCalls++
+		}
+	}
+	if formCalls != 2 || kinds(c) != "dispatch_started,dispatch_bound,result,runtime_terminated" {
+		t.Fatalf("calls=%v observations=%s", calls, kinds(c))
 	}
 }

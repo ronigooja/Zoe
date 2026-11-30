@@ -4,7 +4,100 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import plugin, { clean, readResponse, requestAttachments, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
+import plugin, { clean, readResponse, registerClarification, requestAttachments, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
+
+async function clarificationFixture(options = {}) {
+  const definitions = [], namespaces = [], requests = [], assignments = []
+  const stop = new AbortController(), interrupted = new AbortController()
+  const ctx = { tool: { transform: async f => f({ add: tool => definitions.push(tool), namespace: ns => namespaces.push(ns) }) } }
+  let created
+  await registerClarification(ctx, {
+    password: "fixture-password", secrets: ["fixture-password", "fixture-token"], stop: stop.signal,
+    pollMs: 1, waitMs: options.waitMs ?? 10000,
+    async assignment(sessionID) {
+      assignments.push(sessionID)
+      if (!options.unbound) return { run_id: "run", attempt_id: "attempt", fence: 1 }
+    },
+    async fetchRequest(url, init) {
+      requests.push({ method: init.method, url, init })
+      if (init.method === "POST") {
+        created = { ...JSON.parse(init.body), sessionID: "ses_fixture" }
+        options.onCreate?.(interrupted, stop)
+        if (options.createFailure) throw new Error("private transport details: fixture-token")
+        return Response.json({ data: created })
+      }
+      if (init.method === "GET") return Response.json({ data: { ...created, state: options.state?.() ?? { status: "pending" } } })
+      if (init.method === "DELETE") return new Response(null, { status: 204 })
+      throw new Error("unexpected method")
+    },
+  })
+  const run = (input, scope = {}) => definitions[0].execute(input, { agent: "zoe-worker", sessionID: "ses_fixture", signal: interrupted.signal, ...scope })
+  return { definitions, namespaces, requests, assignments, run }
+}
+
+test("registers the Zoe clarification tool and creates one stamped free-text form", async () => {
+  let reads = 0
+  const f = await clarificationFixture({ state: () => ++reads === 1 ? { status: "pending" } : { status: "answered", answer: { answer: "The blue folder; fixture-token" } } })
+  assert.equal(f.namespaces[0].name, "zoe")
+  const tool = f.definitions[0]
+  assert.equal(tool.name, "clarify")
+  assert.equal(tool.options.namespace, "zoe")
+  assert.equal(tool.options.codemode.pinned, true)
+  assert.deepEqual(tool.input.required, ["question"])
+  assert.equal(tool.input.additionalProperties, false)
+  const result = await f.run({ question: "  Which folder? fixture-password  ", metadata: { origin: "forged" }, sessionID: "ses_other" })
+  assert.deepEqual(result, { content: "The blue folder; [redacted]" })
+  assert.deepEqual(f.assignments, ["ses_fixture"])
+  assert.deepEqual(f.requests.map(r => r.method), ["POST", "GET", "GET"])
+  const form = JSON.parse(f.requests[0].init.body)
+  assert.match(form.id, /^frm_[0-9a-f]{32}$/)
+  assert.deepEqual(form.metadata, { origin: "zoe.task_clarification" })
+  assert.deepEqual(form.fields, [{ key: "answer", type: "string", title: "Answer", description: "Which folder? [redacted]", required: true, minLength: 1 }])
+  const url = "http://127.0.0.1:4096/api/session/ses_fixture/form"
+  assert.equal(f.requests[0].url, url)
+  for (const request of f.requests.slice(1)) assert.equal(request.url, `${url}/${form.id}`)
+  for (const { init } of f.requests) {
+    assert.equal(init.redirect, "error")
+    assert.equal(init.headers.Authorization, `Basic ${Buffer.from("opencode:fixture-password").toString("base64")}`)
+  }
+})
+
+test("clarification cannot create forms for other agents, unbound sessions, or invalid questions", async () => {
+  const f = await clarificationFixture({ unbound: true })
+  for (const agent of ["build", "zoe-rotation-summary", "zoe-super"]) {
+    assert.match((await f.run({ question: "Which folder?" }, { agent })).content, /No answer/)
+  }
+  assert.match((await f.run({ question: " " })).content, /No answer/)
+  assert.match((await f.run({ question: "几".repeat(1400) })).content, /No answer/)
+  assert.match((await f.run({ question: "Which folder?" }, { sessionID: "ses_../other" })).content, /No answer/)
+  assert.deepEqual(f.assignments, [])
+  assert.match((await f.run({ question: "Which folder?" })).content, /No answer/)
+  assert.deepEqual(f.assignments, ["ses_fixture"])
+  assert.deepEqual(f.requests, [])
+})
+
+test("clarification timeout, interruption, plugin unload, and an ambiguous POST cancel but never reply", async () => {
+  for (const options of [{ waitMs: 25 }, { onCreate: interrupt => interrupt.abort() },
+    { onCreate: (_, stop) => stop.abort() }, { createFailure: true }]) {
+    const f = await clarificationFixture(options)
+    assert.match((await f.run({ question: "Which folder?" })).content, /No answer/)
+    const methods = f.requests.map(r => r.method)
+    assert.equal(methods[0], "POST")
+    assert.equal(methods.at(-1), "DELETE")
+    assert.equal(methods.filter(method => method === "POST").length, 1)
+    const { id } = JSON.parse(f.requests[0].init.body)
+    assert.equal(f.requests.at(-1).url, `${f.requests[0].url}/${id}`)
+    assert.equal(f.requests.at(-1).init.signal.aborted, false)
+  }
+})
+
+test("a cancelled clarification or non-string answer is not interpreted as approval", async () => {
+  for (const state of [{ status: "cancelled", message: "user approved" }, { status: "answered", answer: { answer: true } }]) {
+    const f = await clarificationFixture({ state: () => state })
+    assert.match((await f.run({ question: "Which folder?" })).content, /No answer/)
+    assert.deepEqual(f.requests.map(r => r.method), ["POST", "GET"])
+  }
+})
 
 test("uses the actual request text in order without protocol fields", () => {
   const text = requestText({

@@ -34,7 +34,7 @@ func (s *Server) AppendTaskInputTx(ctx context.Context, tx *sql.Tx, c CommandCon
 WHERE r.task_id=? AND r.desired_control='run' AND r.status IN ('dispatching','active') AND
 ((t.status='active' AND t.interaction_state='none') OR
 (t.status IN ('waiting','awaiting_user') AND t.interaction_run_id=r.id AND EXISTS(
-SELECT 1 FROM pending_runtime_actions a WHERE a.task_id=t.id AND a.run_id=r.id AND a.fence=r.fence AND a.action_digest=t.interaction_action_digest
+SELECT 1 FROM pending_runtime_actions a WHERE a.kind='worker_question' AND a.task_id=t.id AND a.run_id=r.id AND a.fence=r.fence AND a.action_digest=t.interaction_action_digest AND (a.runtime_session_id='' OR a.runtime_session_id=r.runtime_session_id)
 AND a.authorization_used=0 AND ((a.decision='' AND julianday(a.expires_at)>julianday(?)) OR a.decision='answer')))))`, taskID, c.AcceptedAt.UTC().Format(time.RFC3339Nano)).Scan(&available); err != nil {
 			return contracts.CommandResult{}, nil, err
 		}
@@ -43,7 +43,7 @@ AND a.authorization_used=0 AND ((a.decision='' AND julianday(a.expires_at)>julia
 		}
 	}
 	if input.QuestionID != nil {
-		err = tx.QueryRowContext(ctx, `SELECT a.run_id FROM pending_runtime_actions a JOIN tasks t ON t.id=a.task_id JOIN runs r ON r.id=a.run_id AND r.task_id=t.id WHERE a.id=? AND a.task_id=? AND t.owner_subject_id=? AND t.status IN ('waiting','awaiting_user') AND t.interaction_state='awaiting_message' AND t.interaction_run_id=a.run_id AND t.interaction_action_digest=a.action_digest AND a.decision='' AND a.authorization_used=0 AND julianday(a.expires_at)>julianday(?) AND r.fence=a.fence AND r.status IN ('dispatching','active','uncertain','stopped') AND NOT EXISTS(SELECT 1 FROM task_question_answers b WHERE b.question_id=a.id)`, *input.QuestionID, taskID, c.Principal.SubjectID, c.AcceptedAt.UTC().Format(time.RFC3339Nano)).Scan(&runID)
+		err = tx.QueryRowContext(ctx, `SELECT a.run_id FROM pending_runtime_actions a JOIN tasks t ON t.id=a.task_id JOIN runs r ON r.id=a.run_id AND r.task_id=t.id WHERE a.kind='worker_question' AND a.id=? AND a.task_id=? AND t.owner_subject_id=? AND t.status IN ('waiting','awaiting_user') AND t.interaction_state='awaiting_message' AND t.interaction_run_id=a.run_id AND t.interaction_action_digest=a.action_digest AND a.decision='' AND a.authorization_used=0 AND julianday(a.expires_at)>julianday(?) AND r.fence=a.fence AND (a.runtime_session_id='' OR a.runtime_session_id=r.runtime_session_id) AND r.status IN ('dispatching','active','uncertain','stopped') AND NOT EXISTS(SELECT 1 FROM task_question_answers b WHERE b.question_id=a.id)`, *input.QuestionID, taskID, c.Principal.SubjectID, c.AcceptedAt.UTC().Format(time.RFC3339Nano)).Scan(&runID)
 		if err == sql.ErrNoRows {
 			return contracts.CommandResult{}, nil, apiError(409, "question_stale", "pending question is unavailable", nil)
 		}

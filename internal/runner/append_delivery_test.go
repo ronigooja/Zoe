@@ -131,17 +131,17 @@ func (r *appendRuntime) PromptEntry(_ context.Context, _ RuntimeBinding, e contr
 }
 
 func TestAppendMonitorPausesPendingAndRotating(t *testing.T) {
-	for _, kind := range []string{"permission", "question", "rotation", "stop"} {
+	for _, kind := range []string{"question", "untrusted form", "rotation", "stop"} {
 		t.Run(kind, func(t *testing.T) {
 			j := openTestJournal(t)
 			claim := seedRuntimePhase(t, j, "prompt_sent")
 			c := &appendControl{entries: []contracts.RunEntry{{ID: "a", Content: "followup"}}}
 			f := &runtimeFake{}
-			if kind == "permission" {
-				f.pendingPermissions = []opencode.PermissionRequest{{ID: "p"}}
+			if kind == "untrusted form" {
+				f.pendingForms = []opencode.FormRequest{{ID: "tool-form"}}
 			}
 			if kind == "question" {
-				f.pendingForms = []opencode.FormRequest{{ID: "q", Title: "question"}}
+				f.pendingForms = []opencode.FormRequest{clarificationForm("q", "question")}
 			}
 			if kind == "rotation" {
 				f.messages = []opencode.Message{{Type: "assistant", Tokens: opencode.TokenUsage{Input: 100000}}}

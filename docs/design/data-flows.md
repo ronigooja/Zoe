@@ -33,7 +33,7 @@ and gateway database are unchanged.
 
 ## Worker tool permissions
 
-Worker sessions inherit [OpenCode's default tool permissions](https://opencode.ai/docs/permissions/#defaults). Zoe supplies no tool permission overrides or tiers and does not replay legacy rule snapshots. This does not change runner isolation, device authorization, or the tool-free rotation summary session.
+Worker sessions inherit [OpenCode's default tool permissions](https://opencode.ai/docs/permissions/#defaults). Zoe neither configures nor relays tool permissions. This does not change runner isolation, device authorization, or the tool-free rotation summary session. [Task clarification](flows/execution.md#required-behavior) is independent.
 
 ## Main flow
 

@@ -15,12 +15,12 @@ type answerDeliveryJournal interface {
 	SetAnswerState(context.Context, string, string, string, contracts.RunQuestionBinding, string) error
 }
 
-func (e *Engine) deliverBoundAnswer(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, entry contracts.RunEntry, key string) error {
+func (e *Engine) deliverBoundAnswer(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, entry contracts.RunEntry) error {
 	reply, ok := e.Runtime.(FormReply)
 	if !ok {
 		return errors.New("runtime lacks form reply")
 	}
-	pending, ok := e.Runtime.(PendingRequests)
+	pending, ok := e.Runtime.(PendingForms)
 	if !ok {
 		return errors.New("runtime lacks pending-question inspection")
 	}
@@ -31,15 +31,15 @@ func (e *Engine) deliverBoundAnswer(ctx context.Context, c contracts.JobClaim, b
 		return errors.New("control lacks answer acknowledgement")
 	}
 	err := deliverAnswer(ctx, e.Journal, c, b, entry, func() error {
-		if key == "" {
-			return errors.New("runtime question field missing")
-		}
 		observeModel(ctx, b.SessionID, "request", "answer:"+entry.ID, entry.Content)
-		return reply.ReplyForm(ctx, b, entry.Question.RequestID, map[string]any{key: entry.Content})
+		return reply.ReplyForm(ctx, b, entry.Question.RequestID, map[string]any{"answer": entry.Content})
 	}, func() (bool, error) {
 		forms, err := pending.PendingForms(ctx, b)
 		if err != nil {
 			return false, err
+		}
+		if forms == nil {
+			return false, errors.New("runtime did not return a pending-form list")
 		}
 		for _, form := range forms {
 			if form.ID == entry.Question.RequestID {

@@ -15,7 +15,7 @@ import (
 // It fences new/clarify decisions as well as selected-task decisions.
 func stewardSnapshot(ctx context.Context, q rosterQueryer, owner string) (string, error) {
 	rows, err := q.QueryContext(ctx, `SELECT t.id,t.version,t.goal,t.status,t.result,t.summary_result,t.interaction_state,t.interaction_run_id,t.interaction_action_digest,t.interaction_question,
- (SELECT json_group_array(json_array(e.id,e.kind,e.content,e.created_at)) FROM (SELECT * FROM task_entries ORDER BY created_at,id) e WHERE e.task_id=t.id),
+ (SELECT json_group_array(json_array(e.id,e.kind,e.content,e.created_at)) FROM (SELECT * FROM task_entries ORDER BY created_at,id) e WHERE e.task_id=t.id AND NOT EXISTS(SELECT 1 FROM run_append_outcomes o WHERE o.entry_id=e.id AND o.status IN ('not_sent','unconfirmed'))),
  (SELECT json_group_array(json_array(a.id,a.question,a.decision,a.authorization_used,a.expires_at)) FROM (SELECT * FROM pending_runtime_actions ORDER BY id) a WHERE a.task_id=t.id)
  FROM tasks t WHERE t.owner_subject_id=? ORDER BY t.id`, owner)
 	if err != nil {

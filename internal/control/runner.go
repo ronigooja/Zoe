@@ -234,7 +234,7 @@ func (s *Server) handleClaims(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if err = markRunEntries(r.Context(), tx, runID, "initial", initialEntries); err != nil {
+	if err = saveInitialEntries(r.Context(), tx, runID, initialEntries); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -301,7 +301,6 @@ func (s *Server) handleRotationContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot := contracts.RotationContext{SchemaVersion: 1, Entries: entries, PriorContexts: prior}
-	selected := entries
 	if snapshotID := r.URL.Query().Get("snapshot_id"); snapshotID != "" {
 		if len(snapshotID) > 64 {
 			writeError(w, apiError(400, "invalid_request", "snapshot id too long", nil))
@@ -323,9 +322,6 @@ func (s *Server) handleRotationContext(w http.ResponseWriter, r *http.Request) {
 			stored, err = json.Marshal(snapshot)
 			if err == nil {
 				_, err = tx.ExecContext(r.Context(), `INSERT INTO run_rotation_snapshots(run_id,snapshot_id,instructions_json) VALUES(?,?,?)`, runID, snapshotID, stored)
-			}
-			if err == nil {
-				err = markRunEntries(r.Context(), tx, runID, "rotation", selected)
 			}
 			if err != nil {
 				writeError(w, err)
@@ -417,21 +413,9 @@ func loadClaim(ctx context.Context, tx *sql.Tx, runID string, cfg Config) (contr
 	if err != nil {
 		return c, err
 	}
-	for _, entry := range entries {
-		var kind string
-		err = tx.QueryRowContext(ctx, `SELECT prompt_kind FROM run_entry_deliveries WHERE run_id=? AND entry_id=?`, runID, entry.ID).Scan(&kind)
-		if errors.Is(err, sql.ErrNoRows) {
-			if c.RuntimeSessionID != "" {
-				c.Entries = append(c.Entries, entry)
-			}
-			continue
-		}
-		if err != nil {
-			return c, err
-		}
-		if kind == "initial" || c.RuntimeSessionID != "" {
-			c.Entries = append(c.Entries, entry)
-		}
+	c.Entries, err = initialRunEntries(ctx, tx, runID, entries)
+	if err != nil {
+		return c, err
 	}
 	c.PriorContexts, err = loadPriorContexts(ctx, tx, c.TaskID)
 	if err != nil {
@@ -521,23 +505,7 @@ func (s *Server) handleCurrentClaims(w http.ResponseWriter, r *http.Request) {
 		}
 		entries, txErr := orderedRunEntries(r.Context(), tx, id, false)
 		if txErr == nil {
-			for _, entry := range entries {
-				var kind string
-				txErr = tx.QueryRowContext(r.Context(), `SELECT prompt_kind FROM run_entry_deliveries WHERE run_id=? AND entry_id=?`, id, entry.ID).Scan(&kind)
-				if errors.Is(txErr, sql.ErrNoRows) {
-					txErr = nil
-					if claim.RuntimeSessionID != "" {
-						claim.Entries = append(claim.Entries, entry)
-					}
-					continue
-				}
-				if txErr != nil {
-					break
-				}
-				if kind == "initial" || claim.RuntimeSessionID != "" {
-					claim.Entries = append(claim.Entries, entry)
-				}
-			}
+			claim.Entries, txErr = initialRunEntries(r.Context(), tx, id, entries)
 		}
 		if txErr == nil {
 			claim.PriorContexts, txErr = loadPriorContexts(r.Context(), tx, claim.TaskID)
@@ -597,9 +565,7 @@ func (s *Server) handleRunControl(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, control)
 }
 
-// handleRuntimeAuthorization is the only path that can mint a one-time
-// authorization for a runner. The runner cannot self-authorize: this endpoint
-// returns no record until a device command has created a pending action.
+// handleRuntimeAuthorization returns accepted, bound worker answers for delivery.
 func (s *Server) handleRuntimeAuthorization(w http.ResponseWriter, r *http.Request) {
 	p, ok := RunnerPrincipalFromContext(r.Context())
 	if !ok || !HasRunnerScope(p, "runner:control:read") {
@@ -613,19 +579,15 @@ func (s *Server) handleRuntimeAuthorization(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var out contracts.RuntimeAuthorization
-	var used int
-	var expires string
-	query := `SELECT a.run_id,a.request_id,a.fence,a.decision,a.expires_at,a.authorization_used,a.message,a.action_digest FROM pending_runtime_actions a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=a.task_id WHERE a.run_id=? AND a.fence=? AND r.runner_id=? AND r.fence=a.fence AND r.status IN ('dispatching','active','uncertain') AND (a.kind<>'worker_question' OR (a.decision='answer' AND t.interaction_run_id=a.run_id AND t.interaction_action_digest=a.action_digest AND EXISTS (SELECT 1 FROM task_question_answers b JOIN task_entries e ON e.id=b.entry_id WHERE b.question_id=a.id AND b.task_id=a.task_id AND e.content=a.message)))`
+	query := `SELECT a.run_id,a.request_id,a.fence,a.decision,a.message,a.action_digest FROM pending_runtime_actions a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=a.task_id WHERE a.run_id=? AND a.fence=? AND r.runner_id=? AND r.fence=a.fence AND (a.runtime_session_id='' OR a.runtime_session_id=r.runtime_session_id) AND r.status IN ('dispatching','active','uncertain') AND a.kind='worker_question' AND a.decision='answer' AND t.interaction_run_id=a.run_id AND t.interaction_action_digest=a.action_digest AND EXISTS (SELECT 1 FROM task_question_answers b JOIN task_entries e ON e.id=b.entry_id WHERE b.question_id=a.id AND b.task_id=a.task_id AND e.content=a.message)`
 	args := []any{runID, fence, p.RunnerID}
 	if requestID != "" {
 		query += ` AND a.request_id=?`
 		args = append(args, requestID)
-	} else {
-		query += ` AND a.kind='worker_question'`
 	}
 	query += ` ORDER BY a.created_at LIMIT 1`
 	var message string
-	err = s.store.DB().QueryRowContext(r.Context(), query, args...).Scan(&out.RunID, &out.RequestID, &out.Fence, &out.Decision, &expires, &used, &message, &out.ActionDigest)
+	err = s.store.DB().QueryRowContext(r.Context(), query, args...).Scan(&out.RunID, &out.RequestID, &out.Fence, &out.Decision, &message, &out.ActionDigest)
 	out.Message = message
 	if errors.Is(err, sql.ErrNoRows) {
 		w.WriteHeader(http.StatusNoContent)
@@ -635,34 +597,16 @@ func (s *Server) handleRuntimeAuthorization(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	if out.Decision == "answer" {
-		err = s.store.DB().QueryRowContext(r.Context(), `SELECT b.entry_id,b.question_id FROM task_question_answers b JOIN pending_runtime_actions a ON a.id=b.question_id WHERE a.run_id=? AND a.request_id=? AND a.fence=? AND b.delivery_state='pending'`, runID, out.RequestID, fence).Scan(&out.EntryID, &out.QuestionID)
-		if errors.Is(err, sql.ErrNoRows) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		// Accepted bound answers are repeatable reads, not expiring capabilities.
-		writeJSON(w, http.StatusOK, out)
-		return
-	}
-	if used != 0 || out.Decision == "" || time.Now().UTC().After(parseTime(expires)) {
+	err = s.store.DB().QueryRowContext(r.Context(), `SELECT b.entry_id,b.question_id FROM task_question_answers b JOIN pending_runtime_actions a ON a.id=b.question_id WHERE a.run_id=? AND a.request_id=? AND a.fence=? AND b.delivery_state='pending'`, runID, out.RequestID, fence).Scan(&out.EntryID, &out.QuestionID)
+	if errors.Is(err, sql.ErrNoRows) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	result, err := s.store.DB().ExecContext(r.Context(), `UPDATE pending_runtime_actions SET authorization_used=1 WHERE run_id=? AND request_id=? AND fence=? AND authorization_used=0`, runID, out.RequestID, fence)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	changed, _ := result.RowsAffected()
-	if changed != 1 {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
+	// Accepted bound answers are repeatable reads, not expiring capabilities.
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -775,10 +719,15 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, apiError(409, "termination_unproven", "termination requires verified host-session interruption for the bound session", nil))
 			return
 		}
-		if proof.RuntimeRequestsDrained && (!hostProof || observation.Kind != "runtime_terminated" || observation.Error != "completed") {
+		if proof.RuntimeRequestsDrained && (!hostProof || observation.Kind != "runtime_terminated" || observation.Error != "completed" || proof.ResultObservationID == "" || len(proof.ResultObservationID) > 128) || !proof.RuntimeRequestsDrained && proof.ResultObservationID != "" {
 			writeError(w, apiError(409, "invalid_request_drain", "request drain requires a successful host-session completion", nil))
 			return
 		}
+	}
+	if observation.Kind == "worker_question" && (boundSession == "" || observation.RuntimeSessionID != boundSession) ||
+		observation.Kind == "result" && observation.RuntimeSessionID != "" && observation.RuntimeSessionID != boundSession {
+		writeError(w, apiError(409, "session_conflict", "observation does not match the bound runtime session", nil))
+		return
 	}
 	if observation.Kind == "no_effect_terminal" {
 		reconciled := observation.NoEffectProof != nil && observation.NoEffectProof.Reconciliation != nil
@@ -913,15 +862,10 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var taskVersion int64
-	var interactionState string
-	if err = tx.QueryRowContext(r.Context(), `SELECT interaction_state FROM tasks WHERE id=?`, taskID).Scan(&interactionState); err != nil {
-		writeError(w, err)
-		return
-	}
 	nextRunStatus := status
 	nextTaskStatus := ""
 	completeResult := false
-	if observation.Kind == "permission_requested" || observation.Kind == "worker_question" {
+	if observation.Kind == "worker_question" {
 		now := time.Now().UTC()
 		if err = tx.QueryRowContext(r.Context(), `SELECT version FROM tasks WHERE id=?`, taskID).Scan(&taskVersion); err != nil {
 			writeError(w, err)
@@ -937,17 +881,22 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, apiError(400, "invalid_request", "pending action request id is required", nil))
 			return
 		}
-		action, _ := payload["action"].(string)
-		question, _ := payload["question"].(string)
-		resources := []string{}
-		if values, ok := payload["resources"].([]any); ok {
-			for _, value := range values {
-				if text, ok := value.(string); ok {
-					resources = append(resources, text)
-				}
+		if old, _ := payload["superseded_request_id"].(string); old != "" {
+			if old == requestID || len(old) > 128 {
+				writeError(w, apiError(400, "invalid_request", "invalid superseded question identity", nil))
+				return
+			}
+			if _, err = tx.ExecContext(r.Context(), `UPDATE pending_runtime_actions SET decision='runtime_closed' WHERE task_id=? AND run_id=? AND fence=? AND runtime_session_id=? AND kind='worker_question' AND request_id=? AND decision='' AND authorization_used=0`, taskID, runID, fence, boundSession, old); err != nil {
+				writeError(w, err)
+				return
 			}
 		}
-		canonical, _ := json.Marshal(map[string]any{"run_id": runID, "request_id": requestID, "action": action, "resources": resources, "question": question})
+		question, _ := payload["question"].(string)
+		if strings.TrimSpace(question) == "" || len(question) > 4000 {
+			writeError(w, apiError(400, "invalid_request", "bounded clarification question required", nil))
+			return
+		}
+		canonical, _ := json.Marshal(map[string]any{"run_id": runID, "request_id": requestID, "question": question})
 		digest := fmt.Sprintf("%x", sha256.Sum256(canonical))
 		id, idErr := randomID()
 		if idErr != nil {
@@ -955,8 +904,7 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		expires := time.Now().UTC().Add(s.cfg.WaitLimit).Format(time.RFC3339Nano)
-		resourcesJSON, _ := json.Marshal(resources)
-		_, err = tx.ExecContext(r.Context(), `INSERT INTO pending_runtime_actions(id,task_id,run_id,fence,request_id,kind,action,resources_json,question,action_digest,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,request_id) DO NOTHING`, id, taskID, runID, fence, requestID, observation.Kind, action, resourcesJSON, question, digest, expires, now.Format(time.RFC3339Nano))
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO pending_runtime_actions(id,task_id,run_id,fence,request_id,kind,question,action_digest,expires_at,created_at,runtime_session_id) VALUES(?,?,?,?,?,'worker_question',?,?,?,?,?) ON CONFLICT(run_id,request_id) DO NOTHING`, id, taskID, runID, fence, requestID, question, digest, expires, now.Format(time.RFC3339Nano), boundSession)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -969,7 +917,7 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taskVersion++
-		if _, err = tx.ExecContext(r.Context(), `UPDATE tasks SET status='awaiting_user',interaction_scope=?,interaction_state=?,interaction_run_id=?,interaction_action_digest=?,interaction_expires_at=?,interaction_expected_version=?,interaction_question=?,version=version+1,updated_at=? WHERE id=?`, map[bool]string{true: "runtime:permission", false: ""}[observation.Kind == "permission_requested"], map[bool]string{true: "explicit_confirmation", false: "awaiting_message"}[observation.Kind == "permission_requested"], runID, digest, expires, taskVersion, question, now.Format(time.RFC3339Nano), taskID); err != nil {
+		if _, err = tx.ExecContext(r.Context(), `UPDATE tasks SET status='awaiting_user',interaction_scope=?,interaction_state=?,interaction_run_id=?,interaction_action_digest=?,interaction_expires_at=?,interaction_expected_version=?,interaction_question=?,version=version+1,updated_at=? WHERE id=?`, "", "awaiting_message", runID, digest, expires, taskVersion, question, now.Format(time.RFC3339Nano), taskID); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -1142,7 +1090,7 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "progress":
-	case "permission_requested", "worker_question":
+	case "worker_question":
 	case "result", "failure":
 	case "no_effect_terminal":
 		if observation.NoEffectProof.Outcome == "stopped" {
@@ -1178,7 +1126,17 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 	case "runtime_terminated":
 		nextRunStatus = "verification_pending"
 		var resultCount, failureCount, pendingCount int
-		if err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM evidence WHERE run_id=? AND kind='agent_result' AND source='runner' AND verified=0`, runID).Scan(&resultCount); err != nil {
+		proof := observation.TerminationProof
+		if proof.RuntimeRequestsDrained {
+			err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM (SELECT observation_id,body FROM runner_observations WHERE run_id=? AND attempt_id=? AND fence=? AND runner_id=? AND kind='result' ORDER BY rowid DESC LIMIT 1) WHERE observation_id=? AND json_extract(body,'$.runtime_session_id')=?`, runID, attempt, fence, p.RunnerID, proof.ResultObservationID, boundSession).Scan(&resultCount)
+			if err == nil && resultCount != 1 {
+				writeError(w, apiError(409, "result_binding_conflict", "completion does not identify a result for the bound session", nil))
+				return
+			}
+		} else {
+			err = tx.QueryRowContext(r.Context(), `SELECT count(*) FROM evidence WHERE run_id=? AND kind='agent_result' AND source='runner' AND verified=0`, runID).Scan(&resultCount)
+		}
+		if err != nil {
 			writeError(w, err)
 			return
 		}
@@ -1187,9 +1145,9 @@ func (s *Server) handleObservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if desired == "run" && observation.TerminationProof.RuntimeRequestsDrained && resultCount > 0 && failureCount == 0 {
-			// This proof covers both request lists on the bound session, checked
+			// This proof covers the form list on the bound session, checked
 			// before cleanup. It is not an acknowledgement of a submitted answer.
-			if _, err = tx.ExecContext(r.Context(), `UPDATE pending_runtime_actions SET decision='runtime_closed' WHERE task_id=? AND run_id=? AND fence=? AND kind IN ('worker_question','permission_requested') AND decision='' AND authorization_used=0`, taskID, runID, fence); err != nil {
+			if _, err = tx.ExecContext(r.Context(), `UPDATE pending_runtime_actions SET decision='runtime_closed' WHERE task_id=? AND run_id=? AND fence=? AND runtime_session_id=? AND kind='worker_question' AND decision='' AND authorization_used=0`, taskID, runID, fence, boundSession); err != nil {
 				writeError(w, err)
 				return
 			}
@@ -1341,7 +1299,7 @@ func validObservationKind(k string) bool {
 	switch k {
 	case "dispatch_started", "dispatch_bound", "progress", "session_rotated", "result", "failure", "effect_unknown", "stop_confirmed", "runtime_terminated", "no_effect_terminal", "create_rejected":
 		return true
-	case "permission_requested", "worker_question":
+	case "worker_question":
 		return true
 	}
 	return false

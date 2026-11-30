@@ -83,6 +83,9 @@ func (e *Engine) StartupCurrent(ctx context.Context, wait time.Duration) ([]cont
 		}
 		claims, err := e.Control.Current(requestCtx)
 		if err == nil {
+			if err := e.replayCompletedClaims(requestCtx, claims); err != nil {
+				return nil, fmt.Errorf("replay queued completion: %w", err)
+			}
 			logging.Infof("runner startup status=ready attempt=%d", attempt)
 			return claims, nil
 		}

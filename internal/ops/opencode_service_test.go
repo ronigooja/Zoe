@@ -40,6 +40,8 @@ func TestRenderedOpenCodeConfigInheritsPermissionsExceptForRotationSummary(t *te
 		agent := agents[id].(map[string]any)
 		if system, ok := agent["system"].(string); !ok || system == "" || agent["model"] != "provider/model" {
 			t.Fatalf("agent %s: %v", id, agent)
+		} else if strings.Contains(system, "tools.zoe.clarify") != (id == "zoe-worker" || id == "zoe-steward") {
+			t.Fatalf("agent %s has unexpected clarification instruction: %s", id, system)
 		}
 		for _, key := range []string{"permission", "permissions"} {
 			if _, exists := agent[key]; exists {

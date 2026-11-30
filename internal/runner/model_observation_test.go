@@ -229,6 +229,11 @@ func TestWorkerWaitsForAdmissionBeforePrompt(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 				case "/runner/v1/runs/run/budget/reservations/runtime-initial-prompt/settlement":
 					fmt.Fprint(w, `{}`)
+				case "/runner/v1/runs/run/prompt-delivery":
+					if !bound.Load() {
+						t.Error("prompt delivery checkpoint preceded runtime binding")
+					}
+					w.WriteHeader(http.StatusNoContent)
 				case "/runner/v1/runs/run":
 					fmt.Fprint(w, `{}`)
 				default:

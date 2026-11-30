@@ -43,7 +43,7 @@ func readPriorTaskContext(ctx context.Context, tx *sql.Tx, p contracts.Principal
 	if result.Valid {
 		prior.Result = &result.String
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.content FROM task_entries e JOIN tasks t ON t.id=e.task_id WHERE e.task_id=? AND e.kind='user_message' AND julianday(e.created_at)>julianday(t.created_at) ORDER BY julianday(e.created_at),e.id`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT e.content FROM task_entries e JOIN tasks t ON t.id=e.task_id WHERE e.task_id=? AND e.kind='user_message' AND julianday(e.created_at)>julianday(t.created_at) AND NOT EXISTS(SELECT 1 FROM run_append_outcomes o WHERE o.entry_id=e.id AND o.status IN ('not_sent','unconfirmed')) ORDER BY julianday(e.created_at),e.id`, id)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -165,6 +165,7 @@ func TestReviewLateCoreMigrationAfterFeatureHistory(t *testing.T) {
 		`DROP INDEX client_diagnostic_events_device_time`, `DROP INDEX client_diagnostic_events_request`, `DROP TABLE client_diagnostic_events`,
 		`DROP TABLE client_policy`,
 		`DROP TABLE run_append_outcomes`,
+		`DROP TABLE run_initial_entries`,
 		`DROP TABLE run_rotation_snapshots`, `DROP TABLE run_entry_deliveries`,
 		`DROP INDEX task_confirmations_task`, `DROP TABLE task_confirmations`,
 		`ALTER TABLE tasks DROP COLUMN interaction_state`, `ALTER TABLE tasks DROP COLUMN interaction_scope`,
@@ -191,7 +192,7 @@ func TestReviewLateCoreMigrationAfterFeatureHistory(t *testing.T) {
 	if _, err := s.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=7`); err != nil {
 		t.Fatal(err)
 	}
-	for _, version := range []int{8, 11, 12, 13, 14, 15, 16, 17, 18} {
+	for _, version := range []int{8, 11, 12, 13, 14, 15, 16, 17, 18, 19} {
 		if _, err := s.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=?`, version); err != nil {
 			t.Fatal(err)
 		}

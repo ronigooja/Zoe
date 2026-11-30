@@ -95,9 +95,10 @@ func renderOpenCodeConfig(o LifecycleOptions) error {
 	}
 	// Worker agents inherit OpenCode's tool permissions. Only the independent
 	// rotation summarizer is restricted to a no-tool session.
+	const clarification = " If required task information cannot be determined, ask one focused free-text question using zoe_clarify (in Code Mode, await tools.zoe.clarify({ question: \"...\" })). Do not use generic forms. Never ask for permission, credentials, or approval of a tool or action through task clarification, and never treat an answer as such approval."
 	agents := map[string]any{
-		"zoe-worker":  map[string]any{"model": model, "system": "Act as Zoe's Worker. Complete the assigned task using tools and subagents as needed and report evidence."},
-		"zoe-steward": map[string]any{"model": model, "system": "Act as Zoe's Worker. Execute the assigned task using tools and subagents as needed; report evidence."},
+		"zoe-worker":  map[string]any{"model": model, "system": "Act as Zoe's Worker. Complete the assigned task using tools and subagents as needed and report evidence." + clarification},
+		"zoe-steward": map[string]any{"model": model, "system": "Act as Zoe's Worker. Execute the assigned task using tools and subagents as needed; report evidence." + clarification},
 		"zoe-super":   map[string]any{"model": model, "system": "Act as Zoe's Super planner. Decompose complex goals and coordinate bounded work."},
 		"zoe-rotation-summary": map[string]any{
 			"model": model, "permissions": []map[string]string{{"action": "*", "resource": "*", "effect": "deny"}},

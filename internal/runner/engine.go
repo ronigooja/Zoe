@@ -122,6 +122,15 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 	fresh := !recovered && !ok && freshWorkerPrompt(claim)
 	ctx = startModelObservation(ctx, e, claim, fresh)
 	if ok {
+		if entry.Claim.AttemptID != claim.AttemptID || entry.Claim.Fence != claim.Fence {
+			return fmt.Errorf("%w: durable run identity differs from claim", ErrOutcomePending)
+		}
+		if entry.Phase == "completion_queued" {
+			if err := e.checkInstance(ctx, claim, false); err != nil {
+				return err
+			}
+			return e.flushPending(ctx, claim.RunID)
+		}
 		// Repair the control-plane binding before any recovery handler can emit
 		// an observation. This is required for prompt_sent and waiting phases,
 		// whose recovery path does not pass through flush.
@@ -140,6 +149,9 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 			case "runtime_terminated", "stop_confirmed", "no_effect_terminal", "create_rejected":
 				return e.flushPending(ctx, claim.RunID)
 			}
+		}
+		if entry.Phase == "completion_staged" {
+			return e.finishCompletion(ctx, claim)
 		}
 		defer func() {
 			if err == nil {
@@ -162,17 +174,33 @@ func (e *Engine) process(ctx context.Context, claim contracts.JobClaim, recovere
 			if entry.Session == "" {
 				return fmt.Errorf("%w: prompt-sent runtime recovery identity incomplete", ErrOutcomePending)
 			}
+			if err := e.flushPending(ctx, claim.RunID); err != nil {
+				return err
+			}
+			snapshot := ""
+			if entry.RotationNewSession == entry.Session && entry.RotationCount > 0 {
+				snapshot = fmt.Sprint(entry.RotationCount)
+			}
+			if err := e.recordPromptDelivery(ctx, claim, entry.Session, snapshot, false); err != nil {
+				return err
+			}
 			if err := e.acknowledgeHistoricalAnswers(ctx, claim); err != nil {
 				return err
 			}
 			return e.monitor(ctx, claim, RuntimeBinding{SessionID: entry.Session})
 		case "rotating", "rotation_create_attempted", "rotation_created":
 			return e.recoverRotation(ctx, claim, entry)
-		case "waiting_permission", "waiting_question":
+		case "waiting_question":
 			if entry.Session == "" {
 				return fmt.Errorf("%w: waiting runtime identity incomplete", ErrOutcomePending)
 			}
+			if err := e.flushPending(ctx, claim.RunID); err != nil {
+				return err
+			}
 			return e.monitor(ctx, claim, RuntimeBinding{SessionID: entry.Session})
+		}
+		if entry.Session != "" {
+			return fmt.Errorf("%w: unrecognized phase for a bound runtime", ErrOutcomePending)
 		}
 	}
 	route, exists := e.Routes[claim.ProfileID]
@@ -262,6 +290,9 @@ func (e *Engine) sendPrompt(ctx context.Context, claim contracts.JobClaim, spec 
 	if fresh {
 		admission = syncInitialObservation(ctx)
 	}
+	if err := e.recordPromptDelivery(ctx, claim, binding.SessionID, "", true); err != nil {
+		return err
+	}
 	if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "prompt_attempted"); err != nil {
 		return err
 	}
@@ -277,6 +308,9 @@ func (e *Engine) sendPrompt(ctx context.Context, claim contracts.JobClaim, spec 
 		return e.markUnknown(ctx, claim)
 	}
 	if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "prompt_sent"); err != nil {
+		return err
+	}
+	if err := e.recordPromptDelivery(ctx, claim, binding.SessionID, "", false); err != nil {
 		return err
 	}
 	if err := e.acknowledgeHistoricalAnswers(ctx, claim); err != nil {
@@ -310,22 +344,24 @@ func (e *Engine) monitor(ctx context.Context, claim contracts.JobClaim, b Runtim
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		entry, exists, err := e.Journal.Entry(ctx, claim.RunID)
+		if err != nil {
+			return err
+		}
+		if !exists || entry.Session != b.SessionID || entry.Claim.AttemptID != claim.AttemptID || entry.Claim.Fence != claim.Fence {
+			return fmt.Errorf("%w: monitored runtime binding changed", ErrOutcomePending)
+		}
 		control, err := e.Control.Control(ctx, claim.RunID)
 		if err == nil && control.DesiredControl == "stop" {
 			_ = e.Runtime.Abort(ctx, b)
 			return e.terminate(ctx, claim, b, "stop_confirmed", true)
 		}
-		entry, _, err := e.Journal.Entry(ctx, claim.RunID)
-		if err != nil {
-			return err
-		}
-		waiting := entry.Phase == "waiting_permission" || entry.Phase == "waiting_question"
-		if waiting && e.WaitLimit > 0 && !entry.Updated.IsZero() && e.now().After(entry.Updated.Add(e.WaitLimit)) {
-			_ = e.Runtime.Abort(ctx, b)
-			return e.terminate(ctx, claim, b, "wait_limit_exceeded", false)
-		}
 		status, err := e.Runtime.Status(ctx, b)
 		if err != nil {
+			if entry.Phase == "waiting_question" && entry.WaitingRequestID != "" && e.clarificationExpired(entry.Updated) {
+				_ = e.Runtime.Abort(ctx, b)
+				return e.terminate(ctx, claim, b, "wait_limit_exceeded", false)
+			}
 			time.Sleep(e.interval())
 			continue
 		}
@@ -348,114 +384,20 @@ func (e *Engine) monitor(ctx context.Context, claim contracts.JobClaim, b Runtim
 				return e.terminate(ctx, claim, b, "tool_step_limit", false)
 			}
 		}
-		pendingKnown := true
-		if pending, ok := e.Runtime.(PendingRequests); ok {
-			requests, reqErr := pending.PendingPermissions(ctx, b)
-			if reqErr != nil {
-				pendingKnown = false
-			}
-			if reqErr == nil && len(requests) > 0 {
-				r := requests[0]
-				entry, _, err := e.Journal.Entry(ctx, claim.RunID)
-				if err != nil {
-					return err
-				}
-				if authc, ok := e.Control.(runtimeAuthorizationControl); ok {
-					if authorization, authErr := authc.RuntimeAuthorization(ctx, claim.RunID, r.ID, claim.Fence); authErr == nil && authorization != nil {
-						decision := opencode.PermissionDecision(authorization.Decision)
-						if decision != opencode.PermissionOnce && decision != opencode.PermissionAlways && decision != opencode.PermissionReject {
-							return errors.New("invalid runtime authorization decision")
-						}
-						if reply, ok := e.Runtime.(PermissionReply); ok {
-							if err := reply.ReplyPermission(ctx, b, r.ID, decision, authorization.Message); err != nil {
-								return err
-							}
-							_ = e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "prompt_sent")
-							continue
-						}
-					}
-				}
-				if entry.Phase != "waiting_permission" {
-					if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "waiting_permission"); err != nil {
-						return err
-					}
-					if err := e.emitPending(ctx, claim, "permission_requested", map[string]any{"request_id": r.ID, "action": r.Action, "resources": r.Resources, "metadata": r.Metadata}); err != nil {
-						return err
-					}
-				}
-				time.Sleep(e.interval())
-				continue
-			}
-			if outstanding, err := e.Journal.PendingAnswerDelivery(ctx, claim.RunID, b.SessionID); err != nil {
-				return err
-			} else if outstanding != nil {
-				if err := e.deliverBoundAnswer(ctx, claim, b, *outstanding, ""); err != nil {
-					return err
-				}
-			}
-			forms, reqErr := pending.PendingForms(ctx, b)
-			if reqErr != nil {
-				pendingKnown = false
-			}
-			if reqErr == nil && len(forms) > 0 {
-				f := forms[0]
-				entry, _, err := e.Journal.Entry(ctx, claim.RunID)
-				if err != nil {
-					return err
-				}
-				if authc, ok := e.Control.(runtimeAuthorizationControl); ok {
-					if authorization, authErr := authc.RuntimeAuthorization(ctx, claim.RunID, f.ID, claim.Fence); authErr == nil && authorization != nil {
-						if authorization.RunID != claim.RunID || authorization.RequestID != f.ID || authorization.Fence != claim.Fence {
-							return errors.New("runtime question authorization binding mismatch")
-						}
-						canonical, _ := json.Marshal(map[string]any{"run_id": claim.RunID, "request_id": f.ID, "action": "", "resources": []string{}, "question": runtimeQuestionText(f)})
-						if authorization.ActionDigest != fmt.Sprintf("%x", sha256.Sum256(canonical)) {
-							return errors.New("runtime question authorization digest mismatch")
-						}
-						if authorization.Decision != "answer" {
-							return errors.New("invalid runtime authorization decision")
-						}
-						reply, ok := e.Runtime.(FormReply)
-						if !ok {
-							return errors.New("runtime does not support same-session form replies")
-						}
-						key := ""
-						if len(f.Fields) > 0 {
-							key, _ = f.Fields[0]["key"].(string)
-						}
-						if key == "" {
-							return errors.New("runtime question form has no field key")
-						}
-						_ = reply
-						answerEntry := contracts.RunEntry{ID: authorization.EntryID, Content: authorization.Message, Question: &contracts.RunQuestionBinding{QuestionID: authorization.QuestionID, RunID: claim.RunID, RequestID: f.ID, ActionDigest: authorization.ActionDigest, Text: runtimeQuestionText(f)}}
-						if err := e.deliverBoundAnswer(ctx, claim, b, answerEntry, key); err != nil {
-							return err
-						}
-						if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "prompt_sent"); err != nil {
-							return err
-						}
-						continue
-					}
-				}
-				question := runtimeQuestionText(f)
-				if entry.Phase != "waiting_question" {
-					if err := e.Journal.SetPhase(ctx, claim.RunID, claim.AttemptID, claim.Fence, "waiting_question"); err != nil {
-						return err
-					}
-					if err := e.emitPending(ctx, claim, "worker_question", map[string]any{"request_id": f.ID, "question": question, "title": f.Title}); err != nil {
-						return err
-					}
-				}
-				time.Sleep(e.interval())
-				continue
-			}
+		pending, _ := e.Runtime.(PendingForms)
+		waiting, formsEmpty, err := e.monitorClarification(ctx, claim, b, entry, pending)
+		if errors.Is(err, errClarificationExpired) {
+			_ = e.Runtime.Abort(ctx, b)
+			return e.terminate(ctx, claim, b, "wait_limit_exceeded", false)
 		}
-		entry, _, err = e.Journal.Entry(ctx, claim.RunID)
 		if err != nil {
 			return err
 		}
-		waiting = entry.Phase == "waiting_permission" || entry.Phase == "waiting_question"
-		if !waiting && !claim.Budget.HardDeadline.IsZero() && e.now().After(claim.Budget.HardDeadline) {
+		if waiting {
+			time.Sleep(e.interval())
+			continue
+		}
+		if !claim.Budget.HardDeadline.IsZero() && e.now().After(claim.Budget.HardDeadline) {
 			_ = e.Runtime.Abort(ctx, b)
 			return e.terminate(ctx, claim, b, "run_deadline_exceeded", false)
 		}
@@ -467,14 +409,16 @@ func (e *Engine) monitor(ctx context.Context, claim contracts.JobClaim, b Runtim
 			continue
 		}
 		observeMessages(ctx, b.SessionID, msgs)
-		if !waiting && e.contextExceeded(ctx, claim, msgs) {
+		// An unanswered clarification may have disappeared, but only completion
+		// can settle it without a replacement, and only on this same session.
+		if formsEmpty && entry.WaitingRequestID == "" && e.contextExceeded(ctx, claim, msgs) {
 			if entry.RotationCount > 0 && e.rotationHasNoRoom(ctx, claim, msgs) {
 				_ = e.Runtime.Abort(ctx, b)
 				return e.terminate(ctx, claim, b, "context_threshold_below_baseline", false)
 			}
 			return e.rotate(ctx, claim, b, msgs, steps)
 		}
-		if !waiting && pendingKnown && control.DesiredControl == "run" && len(control.Entries) > 0 {
+		if formsEmpty && control.DesiredControl == "run" && len(control.Entries) > 0 {
 			if e.deliverEntries(ctx, claim, b, control.Entries) {
 				time.Sleep(e.interval())
 				continue
@@ -498,23 +442,17 @@ func (e *Engine) monitor(ctx context.Context, claim contracts.JobClaim, b Runtim
 			}
 			return e.terminate(ctx, claim, b, "runtime_error", false)
 		}
-		// Pre-completion polls cannot establish that a request did not arrive
-		// concurrently with completion. Recheck both lists on this binding before
-		// publishing the result or interrupting the session.
-		drained := false
-		if pending, ok := e.Runtime.(PendingRequests); ok {
-			permissions, permissionErr := pending.PendingPermissions(ctx, b)
-			forms, formErr := pending.PendingForms(ctx, b)
-			if permissionErr != nil || formErr != nil || len(permissions) != 0 || len(forms) != 0 {
-				time.Sleep(e.interval())
-				continue
-			}
-			drained = true
+		// Recheck the bound session after completion. Native forms do not become
+		// Zoe questions or prevent a successful outcome from being finalized.
+		if pending == nil {
+			return fmt.Errorf("%w: runtime cannot verify form drain", ErrOutcomePending)
 		}
-		if err := e.emitMessage(ctx, claim, "result", "runtime", "runtime result", m); err != nil {
-			return err
+		forms, err := pending.PendingForms(ctx, b)
+		if err != nil || !clarificationsDrained(forms) {
+			time.Sleep(e.interval())
+			continue
 		}
-		return e.terminateWithDrainedRequests(ctx, claim, b, "completed", false, drained)
+		return e.stageCompletion(ctx, claim, b, entry, m)
 	}
 }
 
@@ -839,14 +777,7 @@ func (e *Engine) rotate(ctx context.Context, c contracts.JobClaim, old RuntimeBi
 	if _, err := e.Runtime.Terminate(ctx, old); err != nil {
 		return fmt.Errorf("%w: old session termination during rotation: %v", ErrOutcomePending, err)
 	}
-	observeModel(ctx, binding.SessionID, "request", "rotation", spec.Prompt)
-	if err := e.Runtime.Prompt(ctx, binding, spec.Prompt); err != nil {
-		return e.markUnknown(ctx, c)
-	}
-	if err := e.Journal.SetPhase(ctx, c.RunID, c.AttemptID, c.Fence, "prompt_sent"); err != nil {
-		return err
-	}
-	if err := e.emitSessionRotated(ctx, c, old.SessionID, binding.SessionID, count); err != nil {
+	if err := e.sendRotationPrompt(ctx, c, binding, old.SessionID, count, spec.Prompt); err != nil {
 		return err
 	}
 	return e.monitor(ctx, c, binding)
@@ -981,11 +912,7 @@ func (e *Engine) recoverRotation(ctx context.Context, c contracts.JobClaim, entr
 				return fmt.Errorf("%w: old rotation session termination: %v", ErrOutcomePending, err)
 			}
 		}
-		observeModel(ctx, b.SessionID, "request", "rotation-recovery", entry.RotationSummary)
-		if err := e.Runtime.Prompt(ctx, b, entry.RotationSummary); err != nil {
-			return e.markUnknown(ctx, c)
-		}
-		if err := e.Journal.SetPhase(ctx, c.RunID, c.AttemptID, c.Fence, "prompt_sent"); err != nil {
+		if err := e.sendRotationPrompt(ctx, c, b, entry.RotationOldSession, entry.RotationCount, entry.RotationSummary); err != nil {
 			return err
 		}
 	}
@@ -999,36 +926,23 @@ func (e *Engine) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (e *Engine) emitPending(ctx context.Context, c contracts.JobClaim, kind string, payload map[string]any) error {
-	raw, _ := json.Marshal(payload)
-	entry, _, _ := e.Journal.Entry(ctx, c.RunID)
-	o := contracts.RunnerObservation{ObservationID: observationID(c.RunID, c.AttemptID, c.Fence, kind, string(raw)), RunID: c.RunID, AttemptID: c.AttemptID, Fence: c.Fence, Kind: kind, OccurredAt: e.now(), RuntimeSessionID: entry.Session, Result: raw}
-	stored, err := e.Journal.QueueObservation(ctx, c.RunID, o)
-	if err != nil {
-		return err
-	}
-	return e.observeQueued(ctx, c.RunID, stored)
-}
-
 func (e *Engine) terminate(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, reason string, stopped bool) error {
-	return e.terminateWithDrainedRequests(ctx, c, b, reason, stopped, false)
-}
-
-func (e *Engine) terminateWithDrainedRequests(ctx context.Context, c contracts.JobClaim, b RuntimeBinding, reason string, stopped, drained bool) error {
-	if bc, ok := e.Control.(runBudgetControl); ok {
-		_, _ = bc.SettleBudget(ctx, c.RunID, "runtime-initial-prompt", contracts.RunBudgetSettleRequest{AttemptID: c.AttemptID, Fence: c.Fence, SettlementID: "runtime-initial-prompt-settled", Outcome: "settled", Actual: contracts.RunBudgetUsage{ModelCalls: 1}})
-	}
-	id, err := e.Runtime.Terminate(ctx, b)
-	if err != nil {
+	e.settleInitialPrompt(ctx, c)
+	if _, err := e.Runtime.Terminate(ctx, b); err != nil {
 		return fmt.Errorf("%w: %v", ErrOutcomePending, err)
 	}
-	_ = id
 	kind := "runtime_terminated"
 	if stopped {
 		kind = "stop_confirmed"
 	}
-	proof := &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: b.SessionID, RuntimeContainerID: "", VerifiedAt: time.Now().UTC(), CleanupComplete: true, RuntimeRequestsDrained: drained}
+	proof := &contracts.TerminationProof{Source: "runner_host_session", Method: "session_interrupted", RuntimeSessionID: b.SessionID, VerifiedAt: time.Now().UTC(), CleanupComplete: true}
 	return e.emit(ctx, c, kind, "runtime", reason, proof, nil)
+}
+
+func (e *Engine) settleInitialPrompt(ctx context.Context, c contracts.JobClaim) {
+	if bc, ok := e.Control.(runBudgetControl); ok {
+		_, _ = bc.SettleBudget(ctx, c.RunID, "runtime-initial-prompt", contracts.RunBudgetSettleRequest{AttemptID: c.AttemptID, Fence: c.Fence, SettlementID: "runtime-initial-prompt-settled", Outcome: "settled", Actual: contracts.RunBudgetUsage{ModelCalls: 1}})
+	}
 }
 
 func safeRuntimeID(id string) string {
@@ -1091,6 +1005,16 @@ func (e *Engine) observeQueued(ctx context.Context, run string, observation cont
 	return e.Journal.AcknowledgeObservation(ctx, observation.ObservationID)
 }
 func (e *Engine) emitMessage(ctx context.Context, c contracts.JobClaim, kind, source, summary string, m opencode.Message) error {
+	entry, _, _ := e.Journal.Entry(ctx, c.RunID)
+	o := e.messageObservation(c, kind, summary, entry, m)
+	stored, err := e.Journal.QueueObservation(ctx, c.RunID, o)
+	if err != nil {
+		return err
+	}
+	return e.observeQueued(ctx, c.RunID, stored)
+}
+
+func (e *Engine) messageObservation(c contracts.JobClaim, kind, summary string, entry JournalEntry, m opencode.Message) contracts.RunnerObservation {
 	out := messageText(m)
 	limit := e.Limits.Int("runner_assistant_output_max_bytes")
 	truncated := len(out) > limit
@@ -1102,15 +1026,9 @@ func (e *Engine) emitMessage(ctx context.Context, c contracts.JobClaim, kind, so
 		truncatedValue = true
 	}
 	raw, _ := json.Marshal(map[string]any{"assistant_output": out, "assistant_message": m, "role": c.Role, "assistant_output_truncated": truncatedValue})
-	entry, _, _ := e.Journal.Entry(ctx, c.RunID)
 	evidence := toolEvidence(entry.Session, m)
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", c.RunID, c.AttemptID, kind, summary)))
-	o := contracts.RunnerObservation{ObservationID: hex.EncodeToString(sum[:16]), RunID: c.RunID, AttemptID: c.AttemptID, Fence: c.Fence, Kind: kind, OccurredAt: e.now(), RuntimeSessionID: entry.Session, RuntimeContainerID: entry.Container, Result: raw, ExternalEffects: []contracts.ExternalEffect{}, Evidence: evidence}
-	stored, err := e.Journal.QueueObservation(ctx, c.RunID, o)
-	if err != nil {
-		return err
-	}
-	return e.Control.Observe(ctx, c.RunID, stored)
+	return contracts.RunnerObservation{ObservationID: hex.EncodeToString(sum[:16]), RunID: c.RunID, AttemptID: c.AttemptID, Fence: c.Fence, Kind: kind, OccurredAt: e.now(), RuntimeSessionID: entry.Session, RuntimeContainerID: entry.Container, Result: raw, ExternalEffects: []contracts.ExternalEffect{}, Evidence: evidence}
 }
 
 func messageText(m opencode.Message) string {

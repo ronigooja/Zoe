@@ -684,6 +684,9 @@ func (*capabilityIntegrationRuntime) Prompt(context.Context, runner.RuntimeBindi
 func (*capabilityIntegrationRuntime) Status(context.Context, runner.RuntimeBinding) (map[string]opencode.Status, error) {
 	return map[string]opencode.Status{"runtime-session": {Type: "idle"}}, nil
 }
+func (*capabilityIntegrationRuntime) PendingForms(context.Context, runner.RuntimeBinding) ([]opencode.FormRequest, error) {
+	return []opencode.FormRequest{}, nil
+}
 func (*capabilityIntegrationRuntime) Messages(context.Context, runner.RuntimeBinding) ([]opencode.Message, error) {
 	var message opencode.Message
 	message.Info.ID = "message-1"

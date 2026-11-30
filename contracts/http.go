@@ -340,6 +340,16 @@ type EntryDelivery struct {
 	EntryID      string `json:"entry_id"`
 }
 
+// PromptDelivery checkpoints an immutable initial/rotation prompt, independently
+// of the snapshot that selected its entries.
+type PromptDelivery struct {
+	AttemptID  string `json:"attempt_id"`
+	Fence      uint64 `json:"fence"`
+	SessionID  string `json:"session_id"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	Started    bool   `json:"started,omitempty"`
+}
+
 type ExternalEffect struct {
 	ID        string `json:"id"`
 	Kind      string `json:"kind"`
@@ -557,7 +567,9 @@ type TerminationProof struct {
 	RuntimeContainerID string    `json:"runtime_container_id"`
 	VerifiedAt         time.Time `json:"verified_at"`
 	CleanupComplete    bool      `json:"cleanup_complete"`
-	// RuntimeRequestsDrained attests that both OpenCode request lists were
-	// successfully read and empty after success and before session cleanup.
-	RuntimeRequestsDrained bool `json:"runtime_requests_drained,omitempty"`
+	// RuntimeRequestsDrained attests that the bound session's form list was
+	// successfully read, with no Zoe clarification pending, after success and
+	// before session cleanup.
+	RuntimeRequestsDrained bool   `json:"runtime_requests_drained,omitempty"`
+	ResultObservationID    string `json:"result_observation_id,omitempty"`
 }

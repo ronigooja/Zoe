@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import { readFile } from "node:fs/promises"
+import { setTimeout as delay } from "node:timers/promises"
 
 const encoder = new TextEncoder()
 const roles = new Set(["system", "developer", "user", "assistant", "tool", "function"])
@@ -579,6 +580,111 @@ const id = () => randomBytes(16).toString("hex")
 const socketKey = event => JSON.stringify([event.sessionID, event.kind, event.model.providerID, event.model.id])
 const conversationID = (session, kind) => kind === "primary" ? createHash("sha256").update(session).digest("hex") : undefined
 
+const clarificationOrigin = "zoe.task_clarification"
+const clarificationAgents = new Set(["zoe-worker", "zoe-steward"])
+const clarificationUnavailable = "Task clarification is unavailable. No answer was received."
+// The runner owns the user-facing wait limit (at most 24 hours). This is a
+// fallback if it never interrupts the session.
+const clarificationWatchdogMs = 25 * 60 * 60 * 1000
+
+// Tool registration is location-wide in v2.4.1. Gate execution on both the
+// actual calling agent and a current control-plane assignment to this host.
+export async function registerClarification(ctx, { password, secrets, assignment, stop, fetchRequest = fetch,
+  pollMs = 1000, requestMs = 5000, waitMs = clarificationWatchdogMs }) {
+  if (!password || !ctx.tool?.transform) return
+  const active = new Set()
+  const credential = Buffer.from(`opencode:${password}`).toString("base64")
+  const authorization = `Basic ${credential}`
+  const sanitize = text => clean(text, [authorization, credential, ...secrets])
+  const unavailable = () => ({ content: clarificationUnavailable })
+  const formRequest = (path, method, signal, payload) => fetchRequest(`http://127.0.0.1:4096${path}`, {
+    method, redirect: "error", signal, headers: { Authorization: authorization,
+      ...(payload ? { "Content-Type": "application/json" } : {}) },
+    body: payload ? JSON.stringify(payload) : undefined,
+  })
+  async function execute({ question } = {}, context) {
+    const { agent, sessionID } = context
+    if (!clarificationAgents.has(agent) || !/^ses_[a-zA-Z0-9]+$/.test(sessionID) || active.has(sessionID) ||
+      typeof question !== "string" || !question.trim() || encoder.encode(question).length > 4000) {
+      return unavailable()
+    }
+    question = sanitize(question.trim())
+    const signal = AbortSignal.any([context.signal, stop, AbortSignal.timeout(waitMs)])
+    const forms = `/api/session/${sessionID}/form`
+    const formID = `frm_${id()}`
+    const detail = `${forms}/${formID}`
+    const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(requestMs)])
+    let cancel = false
+    active.add(sessionID)
+    try {
+      signal.throwIfAborted()
+      const bound = await assignment(sessionID, requestSignal())
+      if (!bound?.run_id || !bound?.attempt_id || !bound?.fence) return unavailable()
+      signal.throwIfAborted()
+      cancel = true
+      // Let creation settle under its own short timeout before cancelling. A
+      // preallocated ID makes cleanup possible even when its response is lost.
+      const created = await formRequest(forms, "POST", AbortSignal.timeout(requestMs), {
+        id: formID, title: "Task clarification", metadata: { origin: clarificationOrigin },
+        fields: [{ key: "answer", type: "string", title: "Answer", description: question, required: true, minLength: 1 }],
+      })
+      if (!created.ok) {
+        // A definite rejection, including an ID conflict, did not create our form.
+        if (created.status >= 400 && created.status < 500) cancel = false
+        void created.body?.cancel().catch(() => {})
+        return unavailable()
+      }
+      const { data } = await created.json()
+      if (data?.id !== formID || data?.sessionID !== sessionID || data?.metadata?.origin !== clarificationOrigin) {
+        return unavailable()
+      }
+      for (;;) {
+        signal.throwIfAborted()
+        const response = await formRequest(detail, "GET", requestSignal())
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {})
+          return unavailable()
+        }
+        const { data: info } = await response.json()
+        signal.throwIfAborted()
+        if (info?.id !== formID || info?.sessionID !== sessionID || info?.metadata?.origin !== clarificationOrigin) {
+          return unavailable()
+        }
+        if (info.state?.status === "answered") {
+          cancel = false
+          const answer = info.state.answer?.answer
+          return typeof answer === "string" && answer.trim() ? { content: sanitize(answer) } : unavailable()
+        }
+        if (info.state?.status === "cancelled") cancel = false
+        if (info.state?.status !== "pending") return unavailable()
+        await delay(pollMs, undefined, { signal })
+      }
+    } catch {
+      // Do not expose transport errors, response bodies, credentials, or the
+      // runtime cancellation message as tool output.
+      return unavailable()
+    } finally {
+      if (cancel) {
+        try {
+          const response = await formRequest(detail, "DELETE", AbortSignal.timeout(requestMs))
+          void response.body?.cancel().catch(() => {})
+        } catch {} // Best effort; never send a reply in place of cancellation.
+      }
+      active.delete(sessionID)
+    }
+  }
+  await ctx.tool.transform(editor => {
+    editor.namespace({ name: "zoe", description: "Zoe Worker task clarification" })
+    editor.add({
+      name: "clarify",
+      description: "Ask the user one question for missing information required to complete the assigned task. Do not ask for approval, permission, credentials, or authorization to run a tool or action. Waits for a free-text answer.",
+      input: { type: "object", properties: { question: { type: "string" } }, required: ["question"], additionalProperties: false },
+      options: { namespace: "zoe", codemode: { pinned: true } },
+      execute,
+    })
+  })
+}
+
 export default {
   id: "zoe-opencode-context",
   async setup(ctx) {
@@ -604,6 +710,12 @@ export default {
       origin = url.href.replace(/\/$/, "")
     } catch { return }
     const endpoint = session => `${origin}/runner/v1/opencode/sessions/${encodeURIComponent(session)}/model-observation`
+    async function assignment(session, signal) {
+      const response = await fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal, redirect: "error" })
+      if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
+      return response.json()
+    }
+    await registerClarification(ctx, { password: process.env.OPENCODE_SERVER_PASSWORD, secrets, assignment, stop: stop.signal })
     function reportFailures() {
       clearTimeout(failureReport)
       failureReport = undefined
@@ -625,9 +737,8 @@ export default {
     function lease(session) {
       const prior = leases.get(session)
       if (prior) return prior
-      const pending = fetch(endpoint(session), { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal, redirect: "error" }).then(async response => {
-        if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
-        const value = await response.json()
+      const pending = assignment(session, stop.signal).then(value => {
+        if (!value) return undefined
         const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources, supports_attachments } = value
         return generation && boot && run_id && attempt_id && fence ? {
           fields: { generation, boot, run_id, attempt_id, fence },
