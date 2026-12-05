@@ -163,10 +163,11 @@ func menuSaveModel(m ConfigureMenuIO, d ops.Deployment, base, model, effort, thi
 		return err
 	}
 	fmt.Fprintln(m.Out, "Saved. Zoe server reloaded. Model not tested.")
-	if !confirmModelTest(m) {
-		return nil
+	test, err := confirmModelTest(m)
+	if err != nil || !test {
+		return err
 	}
-	return runMenuModelTest(m, c, kind)
+	return sendMenuModelTest(m.Out, c, kind, "")
 }
 
 func menuSaveMemory(m ConfigureMenuIO, d ops.Deployment, base, model, effort, keyPath string) error {
@@ -214,8 +215,9 @@ func menuSaveMemory(m ConfigureMenuIO, d ops.Deployment, base, model, effort, ke
 		return err
 	}
 	fmt.Fprintln(m.Out, "Saved. Memory worker reloaded. Model not tested.")
-	if !confirmModelTest(m) {
-		return nil
+	test, err := confirmModelTest(m)
+	if err != nil || !test {
+		return err
 	}
 	cfg.Secret = ""
 	testCtx, stop := context.WithTimeout(context.Background(), 60*time.Second)
@@ -305,8 +307,9 @@ func menuWorker(m ConfigureMenuIO) error {
 		return err
 	}
 	fmt.Fprintln(m.Out, "Saved. Worker reloaded. Model not tested.")
-	if !confirmModelTest(m) {
-		return nil
+	test, err := confirmModelTest(m)
+	if err != nil || !test {
+		return err
 	}
 	cfg.Secret = ""
 	testCtx, stop := context.WithTimeout(context.Background(), 60*time.Second)
@@ -340,10 +343,28 @@ func menuTestModel(m ConfigureMenuIO, kind string) error {
 	return runMenuModelTest(m, c, kind)
 }
 
-func confirmModelTest(m ConfigureMenuIO) bool {
-	fmt.Fprint(m.Out, "Send one model test request now? [y/N]: ")
-	answer, err := inputLine(sharedInput(m.In))
-	return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
+func confirmModelTest(m ConfigureMenuIO) (bool, error) {
+	in := sharedInput(m.In)
+	for {
+		fmt.Fprint(m.Out, "Send one model test request now? [y/n]: ")
+		answer, err := inputLine(in)
+		if errors.Is(err, io.EOF) {
+			fmt.Fprintln(m.Out, "No test request sent (input closed).")
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("no test request sent: could not read confirmation: %w", err)
+		}
+		switch strings.ToLower(answer) {
+		case "y", "yes":
+			return true, nil
+		case "n", "no":
+			fmt.Fprintln(m.Out, "No test request sent.")
+			return false, nil
+		default:
+			fmt.Fprintln(m.Out, "Enter y to test or n to skip.")
+		}
+	}
 }
 
 func runMenuModelTest(m ConfigureMenuIO, c ops.ModelConfig, kind string) error {
@@ -360,8 +381,12 @@ func runMenuModelTest(m ConfigureMenuIO, c ops.ModelConfig, kind string) error {
 		}
 		style = strings.TrimSpace(style)
 	}
+	return sendMenuModelTest(m.Out, c, kind, style)
+}
+
+func sendMenuModelTest(out io.Writer, c ops.ModelConfig, kind, style string) error {
 	r, err := ops.TestMenuModel(context.Background(), c, kind, nil, style)
-	return reportModelTest(m.Out, r.Style, r.HTTPStatus, err)
+	return reportModelTest(out, r.Style, r.HTTPStatus, err)
 }
 
 func reportModelTest(out io.Writer, style string, status int, err error) error {

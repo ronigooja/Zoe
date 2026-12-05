@@ -52,7 +52,7 @@ func TestWorkerMenuKeepsCurrentAndRetriesBaseURL(t *testing.T) {
 				base = "http://remote.invalid\n" + cfg.BaseURL + "\n"
 			}
 			var out, errOut bytes.Buffer
-			if err := menuWithRoot(strings.NewReader("6\n"+base+"\n\n\n\n\n\n7\n\n0\n"), &out, &errOut, root); err != nil {
+			if err := menuWithRoot(strings.NewReader("6\n"+base+"\n\n\n\n\nn\n\n7\n\n0\n"), &out, &errOut, root); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Count(out.String(), "PASS protocol=") != 1 || !strings.Contains(out.String(), "Saved.") || !strings.Contains(out.String(), "Reasoning effort") || strings.Contains(out.String(), "Thinking (") {
@@ -128,7 +128,7 @@ func TestModelMenuRollsBackOnReloadFailure(t *testing.T) {
 }
 
 func TestModelMenuReloadBeforeOptionalTestAndEOF(t *testing.T) {
-	for _, answer := range []string{"y\n\n", ""} {
+	for _, answer := range []string{"\ninvalid\ny\n", "n\n", ""} {
 		t.Run(map[bool]string{true: "EOF", false: "test"}[answer == ""], func(t *testing.T) {
 			containerKeyFixture(t)
 			var events []string
@@ -147,10 +147,16 @@ func TestModelMenuReloadBeforeOptionalTestAndEOF(t *testing.T) {
 				})
 			}
 			t.Cleanup(func() { opsManager = old })
-			err := menuModel(ConfigureMenuIO{Root: t.TempDir(), In: strings.NewReader(s.URL + "\nm\nnone\ndisabled\n\n" + answer), Out: io.Discard, ErrOut: io.Discard, PromptSecret: func(io.Writer) ([]byte, error) { return []byte("fixture"), nil }}, "Register")
+			var out bytes.Buffer
+			err := menuModel(ConfigureMenuIO{Root: t.TempDir(), In: strings.NewReader(s.URL + "\nm\nnone\ndisabled\n\n" + answer), Out: &out, ErrOut: io.Discard, PromptSecret: func(io.Writer) ([]byte, error) { return []byte("fixture"), nil }}, "Register")
 			want := "reload,test"
-			if answer == "" {
+			if !strings.HasSuffix(answer, "y\n") {
 				want = "reload"
+				if !strings.Contains(out.String(), "No test request sent") {
+					t.Fatal("skipped test was not reported")
+				}
+			} else if strings.Count(out.String(), "Enter y to test or n to skip.") != 2 || !strings.Contains(out.String(), "PASS protocol=responses HTTP 200") || strings.Contains(out.String(), "Protocol to test") {
+				t.Fatal("invalid input did not re-prompt, or y did not run the test directly")
 			}
 			if err != nil {
 				t.Fatal(err)
