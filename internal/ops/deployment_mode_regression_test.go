@@ -50,7 +50,7 @@ func TestDeploymentModePersistedSystemdMemory(t *testing.T) {
 	}
 	s := modelServer(t)
 	r, err := m.ConfigureMemory(context.Background(), d, MemoryConfig{BaseURL: s.URL, Model: "test-model", Secret: "next", SecretPath: filepath.Join(root, "memory-key")}, filepath.Join(root, "provider-key"), s.Client())
-	if err != nil || !r.OK() {
+	if err != nil || r.HTTPStatus != 0 {
 		t.Fatalf("ConfigureMemory on systemd-supervised Compose: %v (%+v)", err, r)
 	}
 	if d.Mode != ModeCompose || !strings.Contains(strings.Join(*calls, "\n"), "zoe-memory-worker") {
@@ -140,7 +140,7 @@ func TestDeploymentModeProviderPersistsCorrectedDescriptor(t *testing.T) {
 	key := filepath.Join(root, "provider-key")
 	setProviderTestLimits(t)
 	r, err := m.ConfigureProvider(context.Background(), d, ProviderConfig{BaseURL: s.URL, Model: "test-model", Secret: "next", SecretPath: key}, s.Client())
-	if err != nil || !r.OK() {
+	if err != nil || r.HTTPStatus != 0 {
 		t.Fatalf("ConfigureProvider on hybrid deployment: %v", err)
 	}
 	b, err := os.ReadFile(filepath.Join(root, "provider-deployment.json"))

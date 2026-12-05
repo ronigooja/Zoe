@@ -8,7 +8,7 @@ Approved target, not a claim of current implementation, deployment or acceptance
 
 | Producer / fields | Consumer and transformation |
 |---|---|
-| Operator model menu: selected provider/model and effort plus secret references | Probe the proposed configuration, then atomically save/reload the corresponding environment/routes, OpenCode provider/agent configuration and session selection. All Worker layers resolve the same model+effort. |
+| Operator model menu: selected provider/model and effort plus secret references | Validate configuration and credential files locally, then atomically save/reload the corresponding environment/routes, OpenCode provider/agent configuration and session selection. All Worker layers resolve the same model+effort. |
 | Register, Compact, Steward, UI_Controller, memory and Worker consumers | Preserve separate model configurations; changes target the chosen consumer rather than silently changing another or falling back across consumers. |
 | Release/deployment manifest, network configuration, key references and persistent data | Deployment retains existing network reachability, keys and data; gateway image-only update does not implicitly reset configuration or state. |
 
@@ -16,7 +16,7 @@ Approved target, not a claim of current implementation, deployment or acceptance
 
 Never log credentials. Reset and backup are explicit operations; never silently regenerate keys or destroy data to make startup pass. Verify effective runtime/session settings rather than menu success alone.
 
-**Probe.** An operator probe of a model consumer makes one real generation request using the endpoint and protocol style the consumer uses at runtime. Listing models does not establish that a consumer works. The Worker provider probe also lists models, for model metadata and limits, and makes one real `responses` request. A probe makes one request and never retries. Authentication failure (401/403) is reported as such; other HTTP errors, timeouts and network errors are reported as distinct categories, never as authentication failure.
+**Probe.** Saving does not call a model endpoint or list models. An explicit operator test sends one synthetic generation request using the selected consumer's endpoint, model, effort and credential. Worker tests streaming Chat Completions (the managed OpenCode adapter); Memory tests Responses. The server model menu uses the consumer's fixed protocol when set and otherwise asks which runtime protocol to test, defaulting to Responses. It does not negotiate or retry. `zoe provider models` is read-only catalog discovery. A test reports generation connectivity only, not task, tool, structured-output, or session behavior. Report HTTP 401/403 as authentication failure; distinguish explicit model-not-found, other HTTP errors, timeouts, network errors and invalid responses.
 
 **Retry.** Every model request that is retried uses one shared exponential backoff: the delay
 doubles per consecutive failure from a consumer-specific base delay up to a consumer-specific cap,
@@ -235,7 +235,7 @@ sets the level and poll interval together.
 
 ## Failure and recovery
 
-Probe/save/reload failure rolls back the whole change, not a partially selected route. A working consumer does not prove another is configured; report truthful failure. Health/startup success is not end-to-end success.
+Save/reload failure rolls back the whole change, not a partially selected route. A failed optional test does not undo a saved configuration. A working consumer does not prove another is configured. Health/startup success is not end-to-end success.
 
 ## Implementation locations
 
@@ -243,4 +243,4 @@ Probe/save/reload failure rolls back the whole change, not a partially selected 
 
 ## Verification obligations
 
-Verify probe/save/reload failures with atomic rollback, effective model+effort equality across Worker route/provider/agent/session, consumer separation, retained network/key/data and explicit reset/backup/restore evidence; real end-to-end task/result/voice/UI success separately from health. Verify probes against the runtime endpoint, 401/403 stop without retry, transient-failure backoff growth and cap, persistence across restart, and `zoe status` reporting. Follow the [acceptance boundary](../../development.md#evidence-and-acceptance).
+Verify save/reload failures with atomic rollback, effective model+effort equality across Worker route/provider/agent/session, consumer separation, retained network/key/data and explicit reset/backup/restore evidence; real end-to-end task/result/voice/UI success separately from health. Verify saves make no provider requests, explicit tests use the runtime protocol without retry, and failure categories are distinct. Verify runtime 401/403 stop, transient-failure backoff growth and cap, persistence across restart, and `zoe status` reporting. Follow the [acceptance boundary](../../development.md#evidence-and-acceptance).

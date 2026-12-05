@@ -33,7 +33,7 @@ func TestStewardMenuConfigurationAndOwnedKey(t *testing.T) {
 	}))
 	defer s.Close()
 	keyPath := filepath.Join(root, "secrets", "steward-key")
-	input := strings.NewReader("12\n" + s.URL + "\nconfigured-steward\nnone\ndisabled\n" + keyPath + "\nprivate-steward-fixture\ny\n\n13\n\n0\n")
+	input := strings.NewReader("12\n" + s.URL + "\nconfigured-steward\nnone\ndisabled\n" + keyPath + "\nprivate-steward-fixture\ny\n\n\n13\n\n\n0\n")
 	var out, errOut bytes.Buffer
 	if err := menuWithRoot(input, &out, &errOut, root); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestStewardMenuConfigurationAndOwnedKey(t *testing.T) {
 	if strings.Contains(out.String()+errOut.String()+string(env), "private-steward-fixture") {
 		t.Fatal("secret logged")
 	}
-	if strings.Count(out.String(), "PASS style=") != 2 {
+	if strings.Count(out.String(), "PASS protocol=") != 2 {
 		t.Fatalf("probes missing: %s", out.String())
 	}
 	if strings.Contains(out.String()+errOut.String()+logs.String(), "model_call_") {

@@ -46,7 +46,7 @@ func TestProviderTransactionPreservesConfigAndTargetsOnlyRunner(t *testing.T) {
 	})
 	setProviderTestLimits(t)
 	result, err := m.ConfigureProvider(context.Background(), d, ProviderConfig{BaseURL: server.URL, Model: "test-model", SecretPath: secret, Secret: "next"}, server.Client())
-	if err != nil || !result.OK() {
+	if err != nil || result.HTTPStatus != 0 {
 		t.Fatalf("apply: %v %+v", err, result)
 	}
 	contents, _ := os.ReadFile(d.RunnerEnv)
@@ -65,8 +65,8 @@ func TestProviderTransactionPreservesConfigAndTargetsOnlyRunner(t *testing.T) {
 	if err != nil || restored.RunnerService != "zoe-runner.service" {
 		t.Fatal("managed deployment not rediscovered")
 	}
-	if LastProviderCheck(d) == "not checked" {
-		t.Fatal("missing safe check metadata")
+	if LastProviderCheck(d) != "not checked" {
+		t.Fatal("saving must not create a check result")
 	}
 }
 func TestProviderTransactionRestoresAfterPartialReload(t *testing.T) {
@@ -107,14 +107,17 @@ func TestRejectedStagedCredentialDoesNotOverwrite(t *testing.T) {
 	d := testDeployment(t)
 	secret := filepath.Join(d.Root, "token")
 	_ = os.WriteFile(secret, []byte("old"), 0600)
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("save made a network request")
+		w.WriteHeader(401)
+	}))
 	defer s.Close()
 	m := NewManager(func(context.Context, string, ...string) ([]byte, error) {
 		t.Error("reload before validation")
 		return nil, nil
 	})
 	setProviderTestLimits(t)
-	_, err := m.ConfigureProvider(context.Background(), d, ProviderConfig{BaseURL: s.URL, Model: "m", SecretPath: secret, Secret: "bad"}, s.Client())
+	_, err := m.ConfigureProvider(context.Background(), d, ProviderConfig{BaseURL: s.URL, Model: "m", SecretPath: secret, Secret: "bad key"}, s.Client())
 	if err == nil {
 		t.Fatal("accepted invalid credential")
 	}
@@ -144,6 +147,7 @@ func TestMemoryTransactionChangesOnlyMemorySettingsAndReloadsWorker(t *testing.T
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("saving Memory made a network request")
 		if r.Header.Get("Authorization") != "Bearer next" {
 			t.Error("memory credential was not sent")
 		}
@@ -159,7 +163,7 @@ func TestMemoryTransactionChangesOnlyMemorySettingsAndReloadsWorker(t *testing.T
 		return nil, nil
 	})
 	result, err := m.ConfigureMemory(context.Background(), d, MemoryConfig{BaseURL: server.URL, Model: "memory-model", SecretPath: secret, Secret: "next"}, providerSecret, server.Client())
-	if err != nil || !result.OK() {
+	if err != nil || result.HTTPStatus != 0 {
 		t.Fatalf("configure memory: %v %+v", err, result)
 	}
 	data, err := os.ReadFile(d.StackEnv)
@@ -202,7 +206,7 @@ func TestMemoryTransactionReconfigureKeepsWorkerOwnership(t *testing.T) {
 	m := NewManager(func(context.Context, string, ...string) ([]byte, error) { return nil, nil })
 	for _, token := range []string{"next", "next"} {
 		result, err := m.ConfigureMemory(context.Background(), d, MemoryConfig{BaseURL: server.URL, Model: "test-model", SecretPath: secret, Secret: token}, filepath.Join(root, "task-token"), server.Client())
-		if err != nil || !result.OK() {
+		if err != nil || result.HTTPStatus != 0 {
 			t.Fatalf("configure memory: %v %+v", err, result)
 		}
 	}

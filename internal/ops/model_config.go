@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -147,8 +148,67 @@ func ValidateKeyFile(path string) error {
 		return errors.New("key file must not be group- or world-readable")
 	}
 	b, err := os.ReadFile(path)
-	if err != nil || strings.TrimSpace(string(b)) == "" {
-		return errors.New("key file is empty")
+	if err != nil || !validToken(strings.TrimSpace(string(b))) {
+		return errors.New("key file is unreadable, empty or contains whitespace/control characters")
+	}
+	return nil
+}
+
+func (m Manager) ConfigureMenuModel(ctx context.Context, d Deployment, c ModelConfig, kind string, secret []byte) error {
+	c, err := c.Normalized()
+	if err != nil {
+		return err
+	}
+	if _, err := menuModelTimeout(kind, c); err != nil {
+		return err
+	}
+	if c.SecretPath == filepath.Clean(d.StackEnv) || c.SecretPath == filepath.Clean(d.RunnerEnv) {
+		return errors.New("model key and deployment environment paths must be distinct")
+	}
+	unlock, err := lockDeployment(ctx, d)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	env, err := snapshot(d.StackEnv)
+	if err != nil {
+		return err
+	}
+	var key fileSnapshot
+	if len(secret) == 0 {
+		if err := ValidateKeyFile(c.SecretPath); err != nil {
+			return err
+		}
+		if err := ValidateModelKeyReadable(c.SecretPath); err != nil {
+			return err
+		}
+	} else {
+		key, err = snapshot(c.SecretPath)
+		if err != nil {
+			return err
+		}
+	}
+	reload := func(ctx context.Context) error {
+		return m.ReloadCompose(ctx, []string{"zoe-server"}, d.ComposeProject, d.ComposeFile, d.StackEnv)
+	}
+	rollback := func(cause error) error {
+		if len(secret) != 0 {
+			return errors.Join(cause, env.restore(), key.restore())
+		}
+		return errors.Join(cause, env.restore())
+	}
+	if len(secret) != 0 {
+		if err := WriteModelSecretAtomic(c.SecretPath, secret); err != nil {
+			return err
+		}
+	}
+	if err := WriteMenuModelEnvAtomic(d.StackEnv, c, kind); err != nil {
+		return rollback(err)
+	}
+	if err := reload(ctx); err != nil {
+		fresh, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return errors.Join(rollback(err), reload(fresh))
 	}
 	return nil
 }

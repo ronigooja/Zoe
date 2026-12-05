@@ -304,7 +304,7 @@ func (s fileSnapshot) restore() error {
 
 // ConfigureProvider validates a staged credential before modifying persistent state.
 // On any post-write failure it restores all files and restarts the prior configuration.
-func (m Manager) ConfigureProvider(ctx context.Context, d Deployment, c ProviderConfig, client *http.Client) (ProbeResult, error) {
+func (m Manager) ConfigureProvider(ctx context.Context, d Deployment, c ProviderConfig, _ *http.Client) (ProbeResult, error) {
 	if m.Run == nil {
 		m = NewManager(nil)
 	}
@@ -326,20 +326,10 @@ func (m Manager) ConfigureProvider(ctx context.Context, d Deployment, c Provider
 	if !d.HasSystemdRunner() {
 		return ProbeResult{}, errors.New("provider configuration requires the systemd zoe-runner.service deployment")
 	}
-	policy, err := d.loadLimits()
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	result := Probe(ctx, c, client, policy)
-	if !result.OK() {
-		_ = saveProviderCheck(d, result)
-		return result, probeError("provider", result)
-	}
+	result := ProbeResult{Model: c.Model}
 	serviceOptions, managedOpenCode := providerOpenCodeOptions(d)
-	if managedOpenCode {
-		enrichProviderModels(ctx, &result, policy)
-	}
-	paths := []string{d.RunnerEnv, c.SecretPath, filepath.Join(d.Root, "provider-deployment.json")}
+	checkPath := filepath.Join(d.Root, "provider-check.json")
+	paths := []string{d.RunnerEnv, c.SecretPath, filepath.Join(d.Root, "provider-deployment.json"), checkPath}
 	if managedOpenCode {
 		serviceFiles, e := snapshotOpenCode(serviceOptions)
 		if e != nil {
@@ -395,15 +385,6 @@ func (m Manager) ConfigureProvider(ctx context.Context, d Deployment, c Provider
 			errs = append(errs, fmt.Errorf("reload restored configuration: %w", e))
 		}
 		return errors.Join(errs...)
-	}
-	if managedOpenCode {
-		providerID, _, _ := strings.Cut(c.Model, "/")
-		if providerID == "" {
-			providerID = "cliproxyapi"
-		}
-		if err := persistProviderModels(serviceOptions, providerID, result.Models); err != nil {
-			return result, rollback(err)
-		}
 	}
 	if d.HasSystemdRunner() {
 		canonicalSecretDir := filepath.Clean(c.SecretPath) == filepath.Join("/etc/zoe", "runner-secrets", filepath.Base(c.SecretPath)) && filepath.Dir(filepath.Clean(c.SecretPath)) == "/etc/zoe/runner-secrets"
@@ -480,8 +461,8 @@ func (m Manager) ConfigureProvider(ctx context.Context, d Deployment, c Provider
 	if err = m.RefreshProvider(fresh, d); err != nil {
 		return result, rollback(err)
 	}
-	if err = saveProviderCheck(d, result); err != nil {
-		return result, rollback(fmt.Errorf("save provider check metadata: %w", err))
+	if err = os.Remove(checkPath); err != nil && !os.IsNotExist(err) {
+		return result, rollback(fmt.Errorf("clear previous provider check: %w", err))
 	}
 	return result, nil
 }
@@ -500,11 +481,7 @@ func (m Manager) TestProvider(ctx context.Context, d Deployment, c ProviderConfi
 		return ProbeResult{}, err
 	}
 	defer unlock()
-	policy, err := d.loadLimits()
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	r := Probe(ctx, c, client, policy)
+	r := Probe(ctx, c, client)
 	if err := saveProviderCheck(d, r); err != nil {
 		return r, err
 	}
@@ -512,6 +489,21 @@ func (m Manager) TestProvider(ctx context.Context, d Deployment, c ProviderConfi
 		return r, probeError("provider", r)
 	}
 	return r, nil
+}
+
+func ProviderModelCatalog(ctx context.Context, d Deployment, c ProviderConfig, client *http.Client) ([]ProviderModelMetadata, error) {
+	policy, err := d.loadLimits()
+	if err != nil {
+		return nil, err
+	}
+	r := DiscoverProviderModels(ctx, c, client, policy)
+	if r.ErrorCategory != "" {
+		return nil, probeError("provider catalog", r)
+	}
+	if r.Models == nil {
+		r.Models = []ProviderModelMetadata{}
+	}
+	return r.Models, nil
 }
 
 // WriteMemoryEnvAtomic changes only the three memory-worker credential
@@ -554,7 +546,7 @@ func WriteMemoryEnvAtomic(path string, c MemoryConfig) error {
 // ConfigureMemory validates a staged memory credential before changing the
 // Compose environment. It restores both files and the prior worker state on
 // every post-write failure.
-func (m Manager) ConfigureMemory(ctx context.Context, d Deployment, c MemoryConfig, providerSecretPath string, client *http.Client) (ProbeResult, error) {
+func (m Manager) ConfigureMemory(ctx context.Context, d Deployment, c MemoryConfig, providerSecretPath string, _ *http.Client) (ProbeResult, error) {
 	if m.Run == nil {
 		m = NewManager(nil)
 	}
@@ -574,18 +566,15 @@ func (m Manager) ConfigureMemory(ctx context.Context, d Deployment, c MemoryConf
 	if d.Mode != ModeCompose {
 		return ProbeResult{}, errors.New("memory configuration requires the managed Compose deployment")
 	}
-	result := probeMemory(ctx, c, client)
-	if !result.OK() {
-		_ = saveMemoryCheck(d, result)
-		return result, probeError("memory", result)
-	}
+	result := ProbeResult{Model: c.Model}
 	unlock, err := lockDeployment(ctx, d)
 	if err != nil {
 		return result, err
 	}
 	defer unlock()
 	saved := make([]fileSnapshot, 0, 3)
-	for _, path := range []string{d.StackEnv, c.SecretPath, filepath.Join(d.Root, "memory-check.json")} {
+	checkPath := filepath.Join(d.Root, "memory-check.json")
+	for _, path := range []string{d.StackEnv, c.SecretPath, checkPath} {
 		s, e := snapshot(path)
 		if e != nil {
 			return result, e
@@ -633,8 +622,8 @@ func (m Manager) ConfigureMemory(ctx context.Context, d Deployment, c MemoryConf
 	if err = m.RefreshMemory(fresh, d); err != nil {
 		return result, rollback(err)
 	}
-	if err = saveMemoryCheck(d, result); err != nil {
-		return result, rollback(fmt.Errorf("save memory check metadata: %w", err))
+	if err = os.Remove(checkPath); err != nil && !os.IsNotExist(err) {
+		return result, rollback(fmt.Errorf("clear previous memory check: %w", err))
 	}
 	return result, nil
 }
@@ -665,10 +654,13 @@ type checkMetadata struct {
 }
 
 func probeError(kind string, result ProbeResult) error {
-	if result.ErrorReason != "" {
-		return fmt.Errorf("%s validation failed: %s: %s", kind, result.ErrorCategory, result.ErrorReason)
+	if result.HTTPStatus != 0 {
+		return fmt.Errorf("%s test failed: %s (HTTP %d)", kind, result.ErrorCategory, result.HTTPStatus)
 	}
-	return fmt.Errorf("%s validation failed: %s", kind, result.ErrorCategory)
+	if result.ErrorReason != "" {
+		return fmt.Errorf("%s test failed: %s: %s", kind, result.ErrorCategory, result.ErrorReason)
+	}
+	return fmt.Errorf("%s test failed: %s", kind, result.ErrorCategory)
 }
 
 func saveProviderCheck(d Deployment, r ProbeResult) error {
@@ -692,7 +684,7 @@ func LastProviderCheck(d Deployment) string {
 		return "unknown"
 	}
 	switch c.Outcome {
-	case "ok", "invalid_configuration", "credential_unavailable", "request_error", "network_error", "timeout", "authentication_failed", "provider_http_error", "invalid_response", "model_unavailable":
+	case "ok", "invalid_configuration", "credential_unavailable", "request_error", "network_error", "timeout", "cancelled", "authentication_failed", "provider_http_error", "invalid_response", "model_unavailable":
 		return c.CheckedAt + " " + c.Outcome
 	}
 	return "unknown"
@@ -720,7 +712,7 @@ func LastMemoryCheck(d Deployment) string {
 		return "unknown"
 	}
 	switch c.Outcome {
-	case "ok", "invalid_configuration", "credential_unavailable", "request_error", "network_error", "timeout", "authentication_failed", "provider_http_error", "invalid_response", "model_unavailable":
+	case "ok", "invalid_configuration", "credential_unavailable", "request_error", "network_error", "timeout", "cancelled", "authentication_failed", "provider_http_error", "invalid_response", "model_unavailable":
 		return c.CheckedAt + " " + c.Outcome
 	}
 	return "unknown"

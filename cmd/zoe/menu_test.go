@@ -154,10 +154,10 @@ func TestMaintenanceMenuTestCompactReportsPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	if err := menuWithRoot(strings.NewReader("11\n\n0\n"), &out, &errOut, root); err != nil {
+	if err := menuWithRoot(strings.NewReader("11\n\n\n0\n"), &out, &errOut, root); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "PASS style=responses HTTP 2xx") {
+	if !strings.Contains(out.String(), "PASS protocol=responses HTTP 200") {
 		t.Fatalf("out=%s err=%s", out.String(), errOut.String())
 	}
 }

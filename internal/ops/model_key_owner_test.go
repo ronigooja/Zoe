@@ -127,7 +127,7 @@ func TestCompactTestFailsEarlyWhenKeyFileUnreadableByServerUser(t *testing.T) {
 	requests := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; w.WriteHeader(401) }))
 	defer s.Close()
-	_, err := TestMenuModel(context.Background(), ModelConfig{BaseURL: s.URL, Model: "m", SecretPath: p}, "Compact", s.Client())
+	_, err := TestMenuModel(context.Background(), ModelConfig{BaseURL: s.URL, Model: "m", SecretPath: p}, "Compact", s.Client(), "")
 	if err == nil || !strings.Contains(err.Error(), p) || !strings.Contains(err.Error(), "not readable by server user 65532:65532") || !strings.Contains(err.Error(), "sudo chown") || strings.Contains(err.Error(), "never-print-this-key") || requests != 0 {
 		t.Fatalf("err=%v requests=%d", err, requests)
 	}

@@ -102,12 +102,12 @@ func TestIndependentMenuModelsConfigureAndProbe(t *testing.T) {
 				_, _ = io.WriteString(w, `{"output_text":"OK"}`)
 			}))
 			defer server.Close()
-			input := tc.configure + "\n" + server.URL + "/v1\n" + tc.kind + "-model\nnone\ndisabled\n\nprivate-fixture\ny\n\n" + tc.test + "\n\n0\n"
+			input := tc.configure + "\n" + server.URL + "/v1\n" + tc.kind + "-model\nnone\ndisabled\n\nprivate-fixture\ny\n\n\n" + tc.test + "\n\n\n0\n"
 			var out, errOut bytes.Buffer
 			if err := menuWithRoot(strings.NewReader(input), &out, &errOut, root); err != nil {
 				t.Fatal(err)
 			}
-			if errOut.Len() != 0 || requests != 2 || strings.Count(out.String(), "PASS style=") != 2 {
+			if errOut.Len() != 0 || requests != 2 || strings.Count(out.String(), "PASS protocol=") != 2 {
 				t.Fatalf("requests=%d errors=%s", requests, errOut.String())
 			}
 			data, err := os.ReadFile(path)
@@ -131,7 +131,7 @@ func TestIndependentMenuModelsConfigureAndProbe(t *testing.T) {
 			if strings.Contains(out.String()+errOut.String()+string(data), "private-fixture") {
 				t.Fatal("secret leaked")
 			}
-			if !strings.Contains(out.String(), "Zoe services reloaded.") || strings.Contains(out.String(), "Apply with:") {
+			if !strings.Contains(out.String(), "Zoe server reloaded.") || strings.Contains(out.String(), "Apply with:") {
 				t.Fatal("missing automatic reload confirmation")
 			}
 			wantCommand := "docker compose --project-name zoe --env-file " + path + " up -d --no-build --no-deps --force-recreate zoe-server"
@@ -169,11 +169,8 @@ func TestIndependentMenuModelsMissingKeysNeverFallback(t *testing.T) {
 				if err := menuWithRoot(strings.NewReader(choice+"\n\n0\n"), &out, &errOut, root); err != nil {
 					t.Fatal(err)
 				}
-				message := "server will not start without it"
-				if kind == "UI_Controller" {
-					message = "required to test the UI controller"
-				}
-				if !strings.Contains(errOut.String(), prefix+"_"+missing) || !strings.Contains(errOut.String(), message) || strings.Contains(out.String(), "PASS style=") {
+				message := map[string]string{"BASE_URL": "base URL must be", "MODEL": "model is required", "API_KEY_FILE": "model key file is required"}[missing]
+				if !strings.Contains(errOut.String(), message) || strings.Contains(out.String(), "PASS protocol=") {
 					t.Fatalf("missing required-key error: %s", errOut.String())
 				}
 			})
@@ -182,7 +179,7 @@ func TestIndependentMenuModelsMissingKeysNeverFallback(t *testing.T) {
 }
 
 func TestIndependentMenuModelsProbeFailureMakesOneCall(t *testing.T) {
-	for _, kind := range []string{"Register", "Compact", "UI_Controller"} {
+	for _, kind := range []string{"Register", "Compact", "Steward", "UI_Controller"} {
 		for _, status := range []int{401, 404, 500} {
 			t.Run(fmt.Sprintf("%s%d", kind, status), func(t *testing.T) {
 				menuManager(t)
@@ -205,13 +202,16 @@ func TestIndependentMenuModelsProbeFailureMakesOneCall(t *testing.T) {
 				if kind == "Compact" {
 					choice = "11"
 				}
+				if kind == "Steward" {
+					choice = "13"
+				}
 				if kind == "UI_Controller" {
 					choice = "25"
 				}
-				if err := menuWithRoot(strings.NewReader(choice+"\n\n0\n"), &out, &errOut, root); err != nil {
+				if err := menuWithRoot(strings.NewReader(choice+"\n\n\n0\n"), &out, &errOut, root); err != nil {
 					t.Fatal(err)
 				}
-				if requests != 1 || errOut.Len() == 0 || strings.Contains(out.String(), "PASS style=") {
+				if requests != 1 || errOut.Len() == 0 || strings.Contains(out.String(), "PASS protocol=") {
 					t.Fatalf("requests=%d errors=%s", requests, errOut.String())
 				}
 			})

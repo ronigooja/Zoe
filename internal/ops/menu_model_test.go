@@ -1,11 +1,39 @@
 package ops
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestMenuModelUsesFixedStewardStyleOrSelectedAutomaticStyle(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(key, []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ kind, fixed, chosen string }{{"Steward", "chat", "responses"}, {"Register", "", "chat"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			calls := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.URL.Path != "/chat/completions" || r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer fixture" {
+					t.Error("unexpected generation request")
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"model_not_found","message":"must-not-be-printed"}}`))
+			}))
+			defer s.Close()
+			r, err := TestMenuModel(context.Background(), ModelConfig{BaseURL: s.URL, Model: "fixture", SecretPath: key, APIStyle: tc.fixed}, tc.kind, s.Client(), tc.chosen)
+			if calls != 1 || r.Style != "chat" || r.HTTPStatus != 404 || r.Category != "model_unavailable" || err == nil || strings.Contains(err.Error(), "must-not-be-printed") {
+				t.Fatalf("calls=%d result=%+v err=%v", calls, r, err)
+			}
+		})
+	}
+}
 
 func TestMenuModelEnvIsolationTimeoutAndLegacyPreservation(t *testing.T) {
 	for _, kind := range []string{"Register", "Compact"} {

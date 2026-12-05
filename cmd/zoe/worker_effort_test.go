@@ -23,7 +23,7 @@ func TestWorkerMenuReasoningEffortOrderRetryAndCurrent(t *testing.T) {
 		t.Fatalf("retry output=%s errors=%s", &out, &errOut)
 	}
 	last := -1
-	for _, label := range []string{"Base URL [", "Model [", "Reasoning effort (none/low/medium/high/max; empty keeps default)", "Key file (", "API key (", "Test now?"} {
+	for _, label := range []string{"Base URL [", "Model [", "Reasoning effort (none/low/medium/high/max; empty keeps default)", "Key file (", "API key (", "Send one model test request now?"} {
 		at := strings.Index(out.String(), label)
 		if at <= last {
 			t.Fatalf("wrong prompt order at %s", label)

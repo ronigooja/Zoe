@@ -54,7 +54,7 @@ func TestCompactTestUsesDisabledThinkingEffortNone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "zoe-stack.env"), []byte(env), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := menuTestModel(root, io.Discard, "Compact"); err != nil {
+	if err := menuTestModel(configureMenuIO(root, strings.NewReader("\n"), io.Discard, io.Discard), "Compact"); err != nil {
 		t.Fatal(err)
 	}
 	reasoning, ok := body["reasoning"].(map[string]any)

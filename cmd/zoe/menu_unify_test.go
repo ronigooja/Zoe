@@ -19,15 +19,11 @@ import (
 func workerMenuFixture(t *testing.T, status int) (string, string) {
 	t.Helper()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer fixture-key" || (r.URL.Path != "/models" && r.URL.Path != "/responses") {
+		if r.Header.Get("Authorization") != "Bearer fixture-key" || r.URL.Path != "/chat/completions" || r.Method != http.MethodPost {
 			t.Error("wrong Worker key or endpoint")
 		}
 		w.WriteHeader(status)
-		if r.URL.Path == "/responses" {
-			_, _ = io.WriteString(w, `{"output_text":"OK"}`)
-			return
-		}
-		_, _ = io.WriteString(w, `{"data":[{"id":"worker-model"},{"id":"worker-changed"}]}`)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(s.Close)
 	root := t.TempDir()
@@ -59,7 +55,7 @@ func TestWorkerMenuKeepsCurrentAndRetriesBaseURL(t *testing.T) {
 			if err := menuWithRoot(strings.NewReader("6\n"+base+"\n\n\n\n\n\n7\n\n0\n"), &out, &errOut, root); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(out.String(), "PASS HTTP 2xx") != 2 || !strings.Contains(out.String(), "Saved.") || !strings.Contains(out.String(), "Reasoning effort") || strings.Contains(out.String(), "Thinking (") {
+			if strings.Count(out.String(), "PASS protocol=") != 1 || !strings.Contains(out.String(), "Saved.") || !strings.Contains(out.String(), "Reasoning effort") || strings.Contains(out.String(), "Thinking (") {
 				t.Fatalf("Worker output=%s errors=%s", &out, &errOut)
 			}
 			if strings.Count(errOut.String(), "Nothing was saved.") != map[bool]int{false: 0, true: 1}[retry] {
@@ -76,7 +72,7 @@ func TestWorkerMenuKeepsCurrentAndRetriesBaseURL(t *testing.T) {
 	}
 }
 
-func TestWorkerMenuProbeAndReloadFailuresPreserveConfiguration(t *testing.T) {
+func TestWorkerMenuOnlyReloadFailureRollsBack(t *testing.T) {
 	for _, reload := range []bool{false, true} {
 		t.Run(map[bool]string{false: "probe", true: "reload"}[reload], func(t *testing.T) {
 			fakeServices(t, reload)
@@ -88,25 +84,27 @@ func TestWorkerMenuProbeAndReloadFailuresPreserveConfiguration(t *testing.T) {
 			path := filepath.Join(root, "zoe-runner.env")
 			before, _ := os.ReadFile(path)
 			var out, errOut bytes.Buffer
-			if err := menuWithRoot(strings.NewReader("6\n\nworker-changed\nhigh\n\n\n\n7\n\n0\n"), &out, &errOut, root); err != nil {
+			input := "6\n\nworker-changed\nhigh\n\n\ny\n\n0\n"
+			if reload {
+				input = "6\n\nworker-changed\nhigh\n\n\n\n0\n"
+			}
+			if err := menuWithRoot(strings.NewReader(input), &out, &errOut, root); err != nil {
 				t.Fatal(err)
 			}
 			after, _ := os.ReadFile(path)
 			secret, _ := os.ReadFile(key)
-			if !bytes.Equal(before, after) || string(secret) != "fixture-key\n" || !strings.Contains(errOut.String(), "Error:") || strings.Contains(out.String(), "Saved.") {
-				t.Fatal("transaction failure not surfaced or configuration changed")
-			}
-			if reload && !strings.Contains(errOut.String(), "reload restored configuration") {
-				t.Fatal("rollback reload failure missing")
-			}
-			if !reload && !strings.Contains(out.String(), "FAIL HTTP 4xx") {
-				t.Fatal("Worker test failure output missing")
+			if reload {
+				if !bytes.Equal(before, after) || string(secret) != "fixture-key\n" || !strings.Contains(errOut.String(), "reload restored configuration") || strings.Contains(out.String(), "Saved.") {
+					t.Fatal("reload failure did not roll back")
+				}
+			} else if !strings.Contains(string(after), "worker-changed") || strings.TrimSpace(string(secret)) != "fixture-key" || !strings.Contains(out.String(), "Saved.") || !strings.Contains(errOut.String(), "authentication_failed (HTTP 401)") {
+				t.Fatal("optional test failure was not reported separately from save")
 			}
 		})
 	}
 }
 
-func TestModelMenuReloadFailureAfterSave(t *testing.T) {
+func TestModelMenuRollsBackOnReloadFailure(t *testing.T) {
 	containerKeyFixture(t)
 	old := opsManager
 	opsManager = func() ops.Manager {
@@ -121,17 +119,16 @@ func TestModelMenuReloadFailureAfterSave(t *testing.T) {
 	root := t.TempDir()
 	var out, errOut bytes.Buffer
 	err := menuModel(ConfigureMenuIO{Root: root, In: strings.NewReader("https://gateway.example\nm\nnone\ndisabled\n\nn\n"), Out: &out, ErrOut: &errOut, PromptSecret: func(io.Writer) ([]byte, error) { return []byte("fixture"), nil }}, "Register")
-	if err == nil || !strings.Contains(err.Error(), "saved but service reload failed") || strings.Contains(err.Error()+errOut.String(), "Nothing was saved") {
+	if err == nil || !strings.Contains(err.Error(), "simulated reload failure") || strings.Contains(out.String(), "Saved.") {
 		t.Fatalf("err=%v output=%s", err, &errOut)
 	}
-	data, readErr := os.ReadFile(filepath.Join(root, "zoe-stack.env"))
-	if readErr != nil || !strings.Contains(string(data), `ZOE_REGISTER_MODEL="m"`) {
-		t.Fatal("saved configuration lost")
+	if _, err := os.Stat(filepath.Join(root, "zoe-stack.env")); !os.IsNotExist(err) {
+		t.Fatal("failed configuration was retained")
 	}
 }
 
-func TestModelMenuReloadAfterOptionalTestAndEOF(t *testing.T) {
-	for _, answer := range []string{"y\n", ""} {
+func TestModelMenuReloadBeforeOptionalTestAndEOF(t *testing.T) {
+	for _, answer := range []string{"y\n\n", ""} {
 		t.Run(map[bool]string{true: "EOF", false: "test"}[answer == ""], func(t *testing.T) {
 			containerKeyFixture(t)
 			var events []string
@@ -151,13 +148,11 @@ func TestModelMenuReloadAfterOptionalTestAndEOF(t *testing.T) {
 			}
 			t.Cleanup(func() { opsManager = old })
 			err := menuModel(ConfigureMenuIO{Root: t.TempDir(), In: strings.NewReader(s.URL + "\nm\nnone\ndisabled\n\n" + answer), Out: io.Discard, ErrOut: io.Discard, PromptSecret: func(io.Writer) ([]byte, error) { return []byte("fixture"), nil }}, "Register")
-			want := "test,reload"
+			want := "reload,test"
 			if answer == "" {
 				want = "reload"
-				if !errors.Is(err, io.EOF) {
-					t.Fatal(err)
-				}
-			} else if err != nil {
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(events, ",") != want {

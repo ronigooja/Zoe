@@ -147,44 +147,26 @@ func menuSaveModel(m ConfigureMenuIO, d ops.Deployment, base, model, effort, thi
 	if err != nil {
 		return err
 	}
-	if len(secret) > 0 {
-		if err := ops.WriteModelSecretAtomic(keyPath, secret); err != nil {
-			return err
-		}
+	defer func() {
 		for i := range secret {
 			secret[i] = 0
 		}
-	} else if err := ops.ValidateKeyFile(keyPath); err != nil {
-		return err
-	}
+	}()
 	c, err := d.MenuModelConfig(kind)
 	if err != nil {
 		return err
 	}
 	c.BaseURL, c.Model, c.ReasoningEffort, c.Thinking, c.SecretPath = base, model, effort, thinking, keyPath
-	if err := ops.WriteMenuModelEnvAtomic(d.StackEnv, c, kind); err != nil {
-		return err
-	}
-	fmt.Fprintln(m.Out, "Saved.")
-	fmt.Fprint(m.Out, "Test now? [Y/n]: ")
-	answer, err := inputLine(sharedInput(m.In))
-	if err == nil && (strings.TrimSpace(answer) == "" || strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes")) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		r, testErr := ops.TestMenuModel(ctx, c, kind, nil)
-		if testErr != nil {
-			fmt.Fprintf(m.ErrOut, "FAIL HTTP %dxx latency=%dms: %s\n", r.HTTPStatus/100, r.Latency.Milliseconds(), safeLabel(testErr.Error()))
-		} else {
-			fmt.Fprintf(m.Out, "PASS style=%s HTTP %dxx latency=%dms category=%s\n", safeLabel(r.Style), r.HTTPStatus/100, r.Latency.Milliseconds(), safeLabel(r.Category))
-		}
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	if reloadErr := opsManager().ReloadCompose(ctx, []string{"zoe-server"}, d.ComposeProject, d.ComposeFile, d.StackEnv); reloadErr != nil {
-		return fmt.Errorf("saved but service reload failed: %s", safeLabel(reloadErr.Error()))
+	if err := opsManager().ConfigureMenuModel(ctx, d, c, kind, secret); err != nil {
+		return err
 	}
-	fmt.Fprintln(m.Out, "Zoe services reloaded.")
-	return err
+	fmt.Fprintln(m.Out, "Saved. Zoe server reloaded. Model not tested.")
+	if !confirmModelTest(m) {
+		return nil
+	}
+	return runMenuModelTest(m, c, kind)
 }
 
 func menuSaveMemory(m ConfigureMenuIO, d ops.Deployment, base, model, effort, keyPath string) error {
@@ -227,25 +209,19 @@ func menuSaveMemory(m ConfigureMenuIO, d ops.Deployment, base, model, effort, ke
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	result, err := opsManager().ConfigureMemory(ctx, d, cfg, provider.SecretPath, nil)
-	fmt.Fprintf(m.Out, "HTTP status: %d\nModel available: %t\n", result.HTTPStatus, result.ModelAvailable)
+	_, err = opsManager().ConfigureMemory(ctx, d, cfg, provider.SecretPath, nil)
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(m.Out, "Test now? [Y/n]: ")
-	answer, err := inputLine(sharedInput(m.In))
-	if err != nil {
-		return err
+	fmt.Fprintln(m.Out, "Saved. Memory worker reloaded. Model not tested.")
+	if !confirmModelTest(m) {
+		return nil
 	}
-	if strings.TrimSpace(answer) == "" || strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes") {
-		testResult, testErr := opsManager().TestMemory(ctx, d, cfg, nil)
-		if testErr != nil {
-			fmt.Fprintf(m.ErrOut, "FAIL HTTP %dxx\n", testResult.HTTPStatus/100)
-		} else {
-			fmt.Fprintf(m.Out, "PASS HTTP %dxx\n", testResult.HTTPStatus/100)
-		}
-	}
-	return nil
+	cfg.Secret = ""
+	testCtx, stop := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stop()
+	r, err := opsManager().TestMemory(testCtx, d, cfg, nil)
+	return reportModelTest(m.Out, "responses", r.HTTPStatus, err)
 }
 
 func menuProviderDeployment(ctx context.Context, root string) (ops.Deployment, ops.ProviderConfig, error) {
@@ -328,43 +304,32 @@ func menuWorker(m ConfigureMenuIO) error {
 	if _, err := opsManager().ConfigureProvider(ctx, d, cfg, nil); err != nil {
 		return err
 	}
-	fmt.Fprintln(m.Out, "Saved.")
-	fmt.Fprint(m.Out, "Test now? [Y/n]: ")
-	answer, err := inputLine(sharedInput(m.In))
-	if err != nil {
-		return err
+	fmt.Fprintln(m.Out, "Saved. Worker reloaded. Model not tested.")
+	if !confirmModelTest(m) {
+		return nil
 	}
-	if strings.TrimSpace(answer) == "" || strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes") {
-		r, testErr := opsManager().TestProvider(ctx, d, cfg, nil)
-		if testErr != nil {
-			fmt.Fprintf(m.ErrOut, "FAIL HTTP %dxx\n", r.HTTPStatus/100)
-		} else {
-			fmt.Fprintf(m.Out, "PASS HTTP %dxx\n", r.HTTPStatus/100)
-		}
-	}
-	return nil
+	cfg.Secret = ""
+	testCtx, stop := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stop()
+	r, err := opsManager().TestProvider(testCtx, d, cfg, nil)
+	return reportModelTest(m.Out, "chat (streaming)", r.HTTPStatus, err)
 }
 
 func menuTestWorker(root string, out io.Writer) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	d, cfg, err := menuProviderDeployment(ctx, root)
 	if err != nil {
 		return err
 	}
 	r, err := opsManager().TestProvider(ctx, d, cfg, nil)
-	if err != nil {
-		fmt.Fprintf(out, "FAIL HTTP %dxx\n", r.HTTPStatus/100)
-		return err
-	}
-	fmt.Fprintf(out, "PASS HTTP %dxx\n", r.HTTPStatus/100)
-	return nil
+	return reportModelTest(out, "chat (streaming)", r.HTTPStatus, err)
 }
 
-func menuTestModel(root string, out io.Writer, kind string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func menuTestModel(m ConfigureMenuIO, kind string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	d, err := ops.DiscoverDeployment(ctx, opsManager(), root)
+	d, err := ops.DiscoverDeployment(ctx, opsManager(), m.Root)
 	if err != nil {
 		return err
 	}
@@ -372,11 +337,40 @@ func menuTestModel(root string, out io.Writer, kind string) error {
 	if err != nil {
 		return err
 	}
-	r, err := ops.TestMenuModel(ctx, c, kind, nil)
+	return runMenuModelTest(m, c, kind)
+}
+
+func confirmModelTest(m ConfigureMenuIO) bool {
+	fmt.Fprint(m.Out, "Send one model test request now? [y/N]: ")
+	answer, err := inputLine(sharedInput(m.In))
+	return err == nil && (strings.EqualFold(strings.TrimSpace(answer), "y") || strings.EqualFold(strings.TrimSpace(answer), "yes"))
+}
+
+func runMenuModelTest(m ConfigureMenuIO, c ops.ModelConfig, kind string) error {
+	if _, err := c.Normalized(); err != nil {
+		return fmt.Errorf("%s: %w", kind, err)
+	}
+	style := c.APIStyle
+	if style == "" {
+		var err error
+		fmt.Fprint(m.Out, "Protocol to test (responses/chat) [responses]: ")
+		style, err = inputLine(sharedInput(m.In))
+		if err != nil {
+			return err
+		}
+		style = strings.TrimSpace(style)
+	}
+	r, err := ops.TestMenuModel(context.Background(), c, kind, nil, style)
+	return reportModelTest(m.Out, r.Style, r.HTTPStatus, err)
+}
+
+func reportModelTest(out io.Writer, style string, status int, err error) error {
 	if err != nil {
-		fmt.Fprintf(out, "FAIL style=%s HTTP %dxx latency=%dms\n", safeLabel(r.Style), r.HTTPStatus/100, r.Latency.Milliseconds())
+		if style != "" {
+			return fmt.Errorf("%s: %w", style, err)
+		}
 		return err
 	}
-	fmt.Fprintf(out, "PASS style=%s HTTP %dxx latency=%dms decision=%s\n", safeLabel(r.Style), r.HTTPStatus/100, r.Latency.Milliseconds(), safeLabel(r.Category))
+	fmt.Fprintf(out, "PASS protocol=%s HTTP %d (generation only)\n", safeLabel(style), status)
 	return nil
 }

@@ -48,17 +48,18 @@ func fakeServices(t *testing.T, failReload bool) *[]string {
 func TestProviderConfigureTestStatusUsePersistedDeployment(t *testing.T) {
 	fakeServices(t, false)
 	token := "private-provider-token"
-	requests := 0
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if (r.URL.Path != "/v1/models" && r.URL.Path != "/v1/responses") || r.Header.Get("Authorization") != "Bearer "+token {
+		if r.Header.Get("Authorization") != "Bearer "+token {
 			t.Error("provider request did not use supplied configuration")
 		}
-		if r.URL.Path == "/v1/responses" {
-			_, _ = io.WriteString(w, `{"output_text":"OK"}`)
-			return
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		case "GET /v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"catalog-model"}]}`)
+		default:
+			t.Error("unexpected provider request")
 		}
-		io.WriteString(w, `{"data":[{"id":"chosen-model"}]}`)
 	}))
 	defer provider.Close()
 	root := t.TempDir()
@@ -78,8 +79,8 @@ func TestProviderConfigureTestStatusUsePersistedDeployment(t *testing.T) {
 	if err := statusOperation([]string{"--root", root}, nil, &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
-	if requests != 4 {
-		t.Fatalf("provider requests = %d", requests)
+	if err := providerModelsOperation([]string{"--root", root}, nil, &out, &errOut); err != nil || !strings.Contains(out.String(), `"id":"catalog-model"`) {
+		t.Fatalf("catalog should work independently of the configured model: %v", err)
 	}
 	if !strings.Contains(out.String(), "chosen-model") || !strings.Contains(out.String(), "last-check=") {
 		t.Fatal("status omitted persisted provider configuration")
@@ -179,6 +180,9 @@ func TestMemoryConfigureConsumesCRLFAnswersFromSingleChunk(t *testing.T) {
 	answers := gateway.URL + "\r\ngpt-6.1-sol\r\nmemory-token\r\n"
 	if err := memoryConfigureOperation([]string{"--root", root, "--secret", filepath.Join(root, "secrets", "mem0-llm-api-key")}, strings.NewReader(answers), &out, &errOut); err != nil {
 		t.Fatalf("configure failed: %v; stderr=%s", err, errOut.String())
+	}
+	if err := memoryTestOperation([]string{"--root", root}, nil, &out, &errOut); err != nil {
+		t.Fatal(err)
 	}
 	if strings.Contains(out.String()+errOut.String(), "invalid_configuration") {
 		t.Fatalf("CRLF prompt input was misparsed: out=%s err=%s", out.String(), errOut.String())

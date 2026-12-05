@@ -39,7 +39,7 @@ func TestProviderModelMetadataOfficialFallbackAndSecretSafe(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-test"}]}`))
 	}))
 	defer gateway.Close()
-	result := Probe(context.Background(), ProviderConfig{BaseURL: gateway.URL, Model: "gpt-test", Secret: "secret"}, gateway.Client())
+	result := DiscoverProviderModels(context.Background(), ProviderConfig{BaseURL: gateway.URL, Model: "gpt-test", Secret: "secret"}, gateway.Client())
 	if !result.OK() {
 		t.Fatal(result)
 	}
@@ -78,7 +78,7 @@ func TestProviderModelMetadataGatewayWinsAndFilters(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-test","context_length":10},{"id":"gpt-image-x"},{"id":"bad key"},{"id":"default"}]}`))
 	}))
 	defer gateway.Close()
-	result := Probe(context.Background(), ProviderConfig{BaseURL: gateway.URL, Model: "default", Secret: "secret"}, gateway.Client())
+	result := DiscoverProviderModels(context.Background(), ProviderConfig{BaseURL: gateway.URL, Model: "default", Secret: "secret"}, gateway.Client())
 	if !result.OK() {
 		t.Fatal(result)
 	}

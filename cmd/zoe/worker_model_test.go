@@ -28,17 +28,8 @@ func TestWorkerMenuModelQualification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeServices(t, false)
-			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests++
-				if (r.URL.Path != "/models" && r.URL.Path != "/responses") || r.Header.Get("Authorization") != "Bearer fixture-key" {
-					t.Error("wrong model probe endpoint or authorization")
-				}
-				if r.URL.Path == "/responses" {
-					_, _ = io.WriteString(w, `{"output_text":"OK"}`)
-					return
-				}
-				_, _ = io.WriteString(w, `{"data":[{"id":"gpt-6.1-sol"},{"id":"gpt-6.1-terra"}]}`)
+				t.Error("save unexpectedly made an HTTP request")
 			}))
 			t.Cleanup(server.Close)
 			root := t.TempDir()
@@ -59,9 +50,6 @@ func TestWorkerMenuModelQualification(t *testing.T) {
 			_, saved, err := menuProviderDeployment(context.Background(), root)
 			if err != nil || saved.Model != tc.want || saved.ReasoningEffort != "high" {
 				t.Fatalf("saved model=%q effort=%q err=%v", saved.Model, saved.ReasoningEffort, err)
-			}
-			if requests != 2 {
-				t.Fatalf("model probe requests=%d", requests)
 			}
 			if !strings.Contains(out.String(), "Model [gpt-6.1-sol]: ") || strings.Contains(out.String(), "hidden") || strings.Contains(out.String(), "fixture-key") || errOut.Len() != 0 {
 				t.Fatal("wrong current model display, hidden-input claim, secret output, or diagnostics")

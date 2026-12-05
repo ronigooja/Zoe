@@ -343,8 +343,8 @@ func modelLimit(raw map[string]any) ModelLimit {
 	return ModelLimit{Context: get("context_length", "context_window", "max_context_length", "context"), Input: get("input_length", "max_input_length", "max_prompt_tokens", "input_token_limit", "input"), Output: get("max_output_length", "max_tokens", "output_token_limit", "output")}
 }
 
-// Probe checks the provider's models endpoint and reports coarse outcomes.
-func Probe(ctx context.Context, c ProviderConfig, client *http.Client, sets ...limits.Set) ProbeResult {
+// DiscoverProviderModels reads catalog metadata independently of generation.
+func DiscoverProviderModels(ctx context.Context, c ProviderConfig, client *http.Client, sets ...limits.Set) ProbeResult {
 	normalized, err := c.Normalized()
 	if err != nil {
 		return ProbeResult{Model: c.Model, ErrorCategory: "invalid_configuration", ErrorReason: err.Error()}
@@ -425,15 +425,7 @@ func Probe(ctx context.Context, c ProviderConfig, client *http.Client, sets ...l
 			}
 		}
 	}
-	if !result.ModelAvailable {
-		result.ErrorCategory = "model_unavailable"
-		return result
-	}
-	// Release the metadata connection before making the generation request.
-	_ = res.Body.Close()
-	generation := probeMemory(ctx, MemoryConfig{BaseURL: normalized.BaseURL, Model: normalized.Model, ReasoningEffort: normalized.ReasoningEffort, SecretPath: normalized.SecretPath, Secret: normalized.Secret}, client)
-	generation.Models = result.Models
-	return generation
+	return result
 }
 
 func modelIDMatches(id, configured string) bool {

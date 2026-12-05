@@ -25,6 +25,7 @@ func init() {
 	_ = RegisterOperation("setup", setupOperation)
 	_ = RegisterOperation("provider configure", providerConfigureOperation)
 	_ = RegisterOperation("provider test", providerTestOperation)
+	_ = RegisterOperation("provider models", providerModelsOperation)
 	_ = RegisterOperation("memory configure", memoryConfigureOperation)
 	_ = RegisterOperation("memory test", memoryTestOperation)
 	_ = RegisterOperation("key init", keyInitOperation)
@@ -336,11 +337,35 @@ func providerConfigureOperation(args []string, in io.Reader, out, errOut io.Writ
 		fmt.Fprintf(errOut, "Provider configuration failed: %s\n", safeLabel(err.Error()))
 		return err
 	}
-	fmt.Fprintln(out, "Provider configured, checked and services reloaded.")
+	fmt.Fprintln(out, "Provider configured and services reloaded. Model not tested.")
 	return nil
 }
 func providerTestOperation(args []string, _ io.Reader, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("provider test", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	f := addProviderFlags(fs, false)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected arguments")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	d, cfg, err := providerDeployment(ctx, f)
+	if err != nil {
+		return err
+	}
+	result, err := opsManager().TestProvider(ctx, d, cfg, nil)
+	fmt.Fprintf(out, "HTTP status: %d\nModel available: %t\nResult: %s\n", result.HTTPStatus, result.ModelAvailable, safeLabel(result.ErrorCategory))
+	if err != nil {
+		fmt.Fprintf(errOut, "Provider test failed: %s\n", safeLabel(err.Error()))
+	}
+	return err
+}
+
+func providerModelsOperation(args []string, _ io.Reader, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("provider models", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	f := addProviderFlags(fs, false)
 	if err := fs.Parse(args); err != nil {
@@ -355,12 +380,11 @@ func providerTestOperation(args []string, _ io.Reader, out, errOut io.Writer) er
 	if err != nil {
 		return err
 	}
-	result, err := opsManager().TestProvider(ctx, d, cfg, nil)
-	fmt.Fprintf(out, "HTTP status: %d\nModel available: %t\nResult: %s\n", result.HTTPStatus, result.ModelAvailable, safeLabel(result.ErrorCategory))
+	models, err := ops.ProviderModelCatalog(ctx, d, cfg, nil)
 	if err != nil {
-		fmt.Fprintf(errOut, "Provider test failed: %s\n", safeLabel(err.Error()))
+		return err
 	}
-	return err
+	return json.NewEncoder(out).Encode(models)
 }
 
 func memoryConfigureOperation(args []string, in io.Reader, out, errOut io.Writer) error {
@@ -523,13 +547,12 @@ func memoryConfigureOperationWithSkip(args []string, in io.Reader, out, errOut i
 	if filepath.Clean(cfg.SecretPath) == filepath.Clean(provider.SecretPath) {
 		return errors.New("memory secret path must be distinct from the task-model secret path")
 	}
-	result, err := opsManager().ConfigureMemory(ctx, d, cfg, provider.SecretPath, nil)
-	fmt.Fprintf(out, "HTTP status: %d\nModel available: %t\nResult: %s\n", result.HTTPStatus, result.ModelAvailable, safeLabel(result.ErrorCategory))
+	_, err = opsManager().ConfigureMemory(ctx, d, cfg, provider.SecretPath, nil)
 	if err != nil {
 		fmt.Fprintf(errOut, "Memory configuration failed: %s\n", safeLabel(err.Error()))
 		return err
 	}
-	fmt.Fprintln(out, "Memory model configured, checked and memory worker reloaded.")
+	fmt.Fprintln(out, "Memory model configured and memory worker reloaded. Model not tested.")
 	return nil
 }
 
@@ -560,7 +583,7 @@ func memoryTestOperation(args []string, _ io.Reader, out, errOut io.Writer) erro
 	if fs.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	d, err := ops.DiscoverDeployment(ctx, opsManager(), *root)
 	if err != nil {

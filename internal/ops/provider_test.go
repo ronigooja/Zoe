@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,18 +59,15 @@ func TestProbeCategoriesAndModel(t *testing.T) {
 		available bool
 	}{
 		{"auth", http.StatusUnauthorized, `{}`, "authentication_failed", false},
-		{"missing", http.StatusOK, `{"data":[{"id":"other"}]}`, "model_unavailable", false},
-		{"ok", http.StatusOK, `{"data":[{"id":"gpt-test"}]}`, "", true},
+		{"missing", http.StatusNotFound, `{"error":{"code":"model_not_found"}}`, "model_unavailable", false},
+		{"wrong endpoint", http.StatusNotFound, `{}`, "provider_http_error", false},
+		{"ok", http.StatusOK, chatProbeFixture, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer secret" {
-					t.Fatal("missing auth")
-				}
-				if r.URL.Path == "/responses" {
-					_, _ = w.Write([]byte(`{"output_text":"OK"}`))
-					return
+				if r.Header.Get("Authorization") != "Bearer secret" || r.URL.Path != "/chat/completions" || r.Method != http.MethodPost {
+					t.Error("wrong authorization or endpoint")
 				}
 				w.WriteHeader(tt.status)
 				_, _ = w.Write([]byte(tt.body))
@@ -89,37 +87,37 @@ func TestProbeCategoriesAndModel(t *testing.T) {
 
 func TestProbeMatchesOpenCodeProviderPrefix(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/responses" {
-			_, _ = w.Write([]byte(`{"output_text":"OK"}`))
-			return
+		var body struct {
+			Model  string
+			Effort string `json:"reasoning_effort"`
+			Stream bool
 		}
-		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-6.1-sol"},{"id":"org/model"}]}`))
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "org/model" || body.Effort != "medium" || !body.Stream {
+			t.Errorf("wrong Worker request: %+v, %v", body, err)
+		}
+		_, _ = w.Write([]byte(chatProbeFixture))
 	}))
 	defer server.Close()
-	for _, model := range []string{"cliproxyapi/gpt-6.1-sol", "gpt-6.1-sol", "org/model"} {
-		result := Probe(context.Background(), ProviderConfig{BaseURL: server.URL, Model: model, Secret: "secret"}, server.Client())
-		if !result.ModelAvailable || result.ErrorCategory != "" {
-			t.Fatalf("model %q result=%+v", model, result)
-		}
-	}
-	wrong := Probe(context.Background(), ProviderConfig{BaseURL: server.URL, Model: "cliproxyapi/other", Secret: "secret"}, server.Client())
-	if wrong.ModelAvailable || wrong.ErrorCategory != "model_unavailable" {
-		t.Fatalf("wrong model result=%+v", wrong)
+	result := Probe(context.Background(), ProviderConfig{BaseURL: server.URL, Model: "cliproxyapi/org/model", ReasoningEffort: "medium", Secret: "secret"}, server.Client())
+	if !result.OK() {
+		t.Fatalf("result=%+v", result)
 	}
 }
 
-func TestProviderProbeBothEndpoints(t *testing.T) {
+const chatProbeFixture = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+func TestProviderProbeOnlyGeneration(t *testing.T) {
 	for _, status := range []int{200, 401, 403, 429, 500} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var paths []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				paths = append(paths, r.Method+" "+r.URL.Path)
 				if r.URL.Path == "/models" {
-					_, _ = w.Write([]byte(`{"data":[{"id":"model"}]}`))
+					w.WriteHeader(http.StatusForbidden)
 					return
 				}
 				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"output_text":"OK"}`))
+				_, _ = w.Write([]byte(chatProbeFixture))
 			}))
 			defer server.Close()
 			result := Probe(context.Background(), ProviderConfig{BaseURL: server.URL, Model: "model", Secret: "fixture"}, server.Client())
@@ -129,7 +127,7 @@ func TestProviderProbeBothEndpoints(t *testing.T) {
 			} else if status != 200 {
 				want = "provider_http_error"
 			}
-			if result.ErrorCategory != want || len(paths) != 2 || paths[0] != "GET /models" || paths[1] != "POST /responses" {
+			if result.ErrorCategory != want || len(paths) != 1 || paths[0] != "POST /chat/completions" {
 				t.Fatalf("result=%+v paths=%v", result, paths)
 			}
 		})

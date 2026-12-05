@@ -16,7 +16,7 @@ func TestUIControllerModelConfiguration(t *testing.T) {
 		want  time.Duration
 		valid bool
 	}{
-		{"", time.Minute, true}, {"500", 500 * time.Millisecond, true}, {"120000", 2 * time.Minute, true}, {"499", 0, false}, {"120001", 0, false},
+		{"", 30 * time.Second, true}, {"500", 500 * time.Millisecond, true}, {"120000", 2 * time.Minute, true}, {"499", 0, false}, {"120001", 0, false},
 	} {
 		got, err := menuModelTimeout("UI_Controller", ModelConfig{TimeoutMS: tc.value})
 		if (err == nil) != tc.valid || (tc.valid && got != tc.want) {

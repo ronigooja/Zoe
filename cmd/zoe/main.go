@@ -26,6 +26,7 @@ var operations = map[string]operation{
 	"setup":              unavailable("setup"),
 	"provider configure": unavailable("provider configure"),
 	"provider test":      unavailable("provider test"),
+	"provider models":    unavailable("provider models"),
 	"memory configure":   unavailable("memory configure"),
 	"memory test":        unavailable("memory test"),
 	"key init":           unavailable("key init"),
@@ -121,7 +122,7 @@ func normalizeCommand(value string) string {
 }
 
 func usageError() error {
-	return errors.New("usage: zoe [setup|install|update|uninstall|provider configure|provider test|memory configure|memory test|key init|key rotate|status|voice configure|voice test|voice status|client-policy show|client-policy set]")
+	return errors.New("usage: zoe [setup|install|update|uninstall|provider configure|provider test|provider models|memory configure|memory test|key init|key rotate|status|voice configure|voice test|voice status|client-policy show|client-policy set]")
 }
 
 func menu(in io.Reader, out, errOut io.Writer) error {
@@ -187,7 +188,7 @@ func menuWithRoot(in io.Reader, out, errOut io.Writer, root string) error {
 			actionErr = menuModel(configureMenuIO(root, in, out, errOut), kind)
 		case "9", "11", "13", "25":
 			kind := map[string]string{"9": "Register", "11": "Compact", "13": "Steward", "25": "UI_Controller"}[choice]
-			actionErr = menuTestModel(root, out, kind)
+			actionErr = menuTestModel(configureMenuIO(root, in, out, errOut), kind)
 		default:
 			name, ok := map[string]string{"1": "status", "2": "setup", "3": "install", "4": "update", "5": "uninstall", "15": "memory test", "16": "voice configure", "17": "voice test", "18": "voice status", "20": "key init", "21": "key rotate", "22": "client-policy show", "23": "client-policy set"}[choice]
 			if ok {
