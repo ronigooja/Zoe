@@ -35,6 +35,9 @@ func TestRenderedOpenCodeConfigInheritsPermissionsExceptForRotationSummary(t *te
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		t.Fatal(err)
 	}
+	if enabled, ok := cfg["websearch"].(bool); !ok || enabled {
+		t.Fatalf("web search must be disabled so no provider consent form is requested: %v", cfg["websearch"])
+	}
 	agents := cfg["agents"].(map[string]any)
 	for _, id := range []string{"zoe-worker", "zoe-steward", "zoe-super"} {
 		agent := agents[id].(map[string]any)

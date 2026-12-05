@@ -121,7 +121,7 @@ func renderOpenCodeConfig(o LifecycleOptions) error {
 	if enabled {
 		mcp["scrapling"] = entry
 	}
-	config := map[string]any{"$schema": "https://opencode.ai/config.json", "model": model, "update": "disable", "providers": providers, "agents": agents, "mcp": map[string]any{"servers": mcp}}
+	config := map[string]any{"$schema": "https://opencode.ai/config.json", "model": model, "update": "disable", "websearch": false, "providers": providers, "agents": agents, "mcp": map[string]any{"servers": mcp}}
 	b, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return err
