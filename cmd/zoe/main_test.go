@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -94,6 +95,15 @@ func TestMenuUsesGroupedTwoDigitLabels(t *testing.T) {
 	}
 	if !called || errOut.Len() != 0 {
 		t.Fatalf("two-digit dispatch failed: called=%v err=%q", called, errOut.String())
+	}
+	menuText := strings.SplitN(out.String(), "Select an option:", 2)[0]
+	last := -1
+	for _, number := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 0} {
+		index := strings.Index(menuText, fmt.Sprintf("\n  %d) ", number))
+		if index <= last {
+			t.Fatalf("menu option %d missing or out of order", number)
+		}
+		last = index
 	}
 }
 
