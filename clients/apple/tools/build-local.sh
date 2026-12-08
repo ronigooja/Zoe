@@ -17,6 +17,7 @@ case "${1:-build}" in
             CODE_SIGNING_ALLOWED=NO build \
             SYMROOT="$root/mac-derived/Build/Products" \
             OBJROOT="$root/mac-derived/Build/Intermediates.noindex" \
+            SHARED_PRECOMPS_DIR="$root/mac-derived/Build/Intermediates.noindex/PrecompiledHeaders" \
             ZOE_SOURCE_REVISION="$(git rev-parse --short=12 HEAD)"
         ;;
     test)

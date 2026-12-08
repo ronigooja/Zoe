@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 clients/apple/Apps/Resources/Assets.xcassets/AppIcon.appiconset/*.png
+clients/apple/Zoe.xcodeproj/project.xcworkspace/

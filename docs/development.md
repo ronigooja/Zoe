@@ -21,8 +21,9 @@ Apple tests and builds run locally or by manual workflow dispatch; pushes and
 pull requests do not trigger them. Linux and documentation checks remain scoped
 automatically on pushes and pull requests.
 
-`clients/apple/tools/build-local.sh` provides unsigned local development verification,
-not release or acceptance; release and app replacement use the GitHub runner.
+`clients/apple/tools/build-local.sh` builds the app locally for development verification only;
+the product is ad-hoc signed, not release-signed, and is not release or acceptance evidence.
+Release and app replacement use the GitHub runner.
 
 Manually dispatch the Apple workflow to obtain the locally signed macOS app in
 the `apple-macos-<SHA>` artifact, retained for three days. Set `release` to
