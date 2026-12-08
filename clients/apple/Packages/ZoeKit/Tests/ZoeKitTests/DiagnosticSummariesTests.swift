@@ -9,6 +9,18 @@ private final class CensusClock: SilenceClock {
 }
 
 final class DiagnosticSummariesTests: XCTestCase {
+    func testVoiceMediaStatsSummaryIsShortAndFreeOfAddresses() {
+        var snapshot = VoiceMediaStats.Snapshot()
+        snapshot.received = 12345; snapshot.lost = 123; snapshot.discarded = 12
+        snapshot.jitterMS = 12.4; snapshot.concealed = 480; snapshot.samples = 9600
+        snapshot.bufferDelay = 3.0; snapshot.emitted = 100; snapshot.rttMS = 123.4
+        snapshot.network = "wifi"; snapshot.local = "host"; snapshot.remote = "srflx"
+        let summary = VoiceMediaStats(snapshot: snapshot).summary
+        XCTAssertEqual(summary, "rx=12345 lost=123 disc=12 jit=12ms conceal=5.0% buf=30ms rtt=123ms net=wifi path=host/srflx")
+        XCTAssertLessThanOrEqual(summary.count, 128)
+        XCTAssertEqual(VoiceMediaStats(snapshot: .init()).summary, "rx=0 lost=0 disc=0 jit=0ms conceal=0.0% buf=0ms rtt=na net=na path=na/na")
+    }
+
     func testCompleteTypeReportsAreBoundedSortedAndNeverSplitEntries() {
         var census = EventCensusDiagnostics(completeTypes: true)
         XCTAssertEqual(census.typeReports(), [])

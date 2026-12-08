@@ -181,6 +181,7 @@ public final class ZoeAppModel: ObservableObject {
 #endif
     private var configuredServerURL: URL?
     private var voiceTransport: LibWebRTCTransport?
+    private var voiceMediaStatsTask: Task<Void, Never>?
     private var voiceAudioSession: VoiceAudioSessionAdapter?
     private struct GatewayCall {
         let response: VoiceDialResponse
@@ -868,6 +869,7 @@ public final class ZoeAppModel: ObservableObject {
             voiceStatus = .active(sessionID: created.voiceSessionId, mediaGeneration: created.generation)
             noteVoiceConnected()
             api.recordDiagnostic(phase: "voice_connected", requestPath: "client", level: .info, voiceSessionID: created.voiceSessionId, voiceGeneration: created.generation, voiceMediaEpoch: mediaEpoch)
+            startVoiceMediaStats(api: api, session: created, mediaEpoch: mediaEpoch)
             #if os(macOS)
             await reportScreenSize()
             #endif
@@ -1246,8 +1248,27 @@ public final class ZoeAppModel: ObservableObject {
     }
     #endif
 
+    private func startVoiceMediaStats(api: APIClient, session: GatewayCall, mediaEpoch: UInt64) {
+        voiceMediaStatsTask?.cancel()
+        guard let transport = voiceTransport else { return }
+        voiceMediaStatsTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self, self.voiceMediaEpoch == mediaEpoch,
+                      let summary = await transport.mediaStatsSummary() else { return }
+                self.recordVoiceMediaStats(summary, api: api, session: session, mediaEpoch: mediaEpoch)
+            }
+        }
+    }
+
+    private func recordVoiceMediaStats(_ summary: String, api: APIClient, session: GatewayCall, mediaEpoch: UInt64, phase: String = "voice_media_stats") {
+        api.recordDiagnostic(phase: phase, requestPath: "client", errorSummary: summary, level: .info, voiceSessionID: session.voiceSessionId, voiceGeneration: session.generation, voiceMediaEpoch: mediaEpoch)
+    }
+
     private func closeVoiceLocalMedia(mediaEpoch: UInt64) {
         guard voiceMediaFence.stop(mediaEpoch) else { return }
+        voiceMediaStatsTask?.cancel()
+        voiceMediaStatsTask = nil
         negotiatingVoiceEpoch = nil
         silence.reset()
         #if DEBUG
@@ -1284,6 +1305,9 @@ public final class ZoeAppModel: ObservableObject {
             let key = "\(mediaEpoch):\(errorType):\(errorSummary)"
             if recordedVoiceMediaLosses.insert(key).inserted {
                 let session = voiceSession
+                if let session, let transport = voiceTransport, let summary = await transport.mediaStatsSummary() {
+                    recordVoiceMediaStats(summary, api: api, session: session, mediaEpoch: mediaEpoch, phase: "voice_media_stats_at_loss")
+                }
                 let peerState = errorType == "connection" ? errorSummary : nil
                 let dataChannelState = errorType == "data_channel" ? errorSummary : nil
                 await api.recordDiagnosticAndWait(

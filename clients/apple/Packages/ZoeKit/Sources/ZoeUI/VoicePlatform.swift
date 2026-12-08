@@ -148,6 +148,17 @@ public final class LibWebRTCTransport: NSObject, WebRTCTransport, @unchecked Sen
         closeImmediately()
     }
 
+    public func mediaStatsSummary() async -> String? {
+        lock.lock()
+        let closed = isClosed
+        lock.unlock()
+        guard !closed else { return nil }
+        let report: RTCStatisticsReport = await withCheckedContinuation { continuation in
+            peerConnection.statistics { continuation.resume(returning: $0) }
+        }
+        return VoiceMediaStats(report: report).summary
+    }
+
     func closeImmediately() {
         lock.lock()
         guard !isClosed else { lock.unlock(); return }
@@ -271,6 +282,65 @@ extension LibWebRTCTransport: RTCDataChannelDelegate {
 #endif
     public func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         onDataMessage?(buffer.data)
+    }
+}
+
+struct VoiceMediaStats {
+    struct Snapshot: Equatable {
+        var received = 0.0, lost = 0.0, jitterMS = 0.0, concealed = 0.0, samples = 0.0
+        var bufferDelay = 0.0, emitted = 0.0, discarded = 0.0, rttMS: Double?
+        var network = "", local = "", remote = ""
+    }
+
+    let snapshot: Snapshot
+
+    init(report: RTCStatisticsReport) {
+        var s = Snapshot()
+        var selectedPair: [String: NSObject]?
+        var candidates: [String: [String: NSObject]] = [:]
+        for stat in report.statistics.values {
+            let values = stat.values
+            func number(_ key: String) -> Double? { (values[key] as? NSNumber)?.doubleValue }
+            switch stat.type {
+            case "inbound-rtp" where (values["kind"] as? String) == "audio":
+                s.received += number("packetsReceived") ?? 0
+                s.lost += number("packetsLost") ?? 0
+                s.jitterMS = max(s.jitterMS, (number("jitter") ?? 0) * 1000)
+                s.concealed += number("concealedSamples") ?? 0
+                s.samples += number("totalSamplesReceived") ?? 0
+                s.bufferDelay += number("jitterBufferDelay") ?? 0
+                s.emitted += number("jitterBufferEmittedCount") ?? 0
+                s.discarded += number("packetsDiscarded") ?? 0
+            case "candidate-pair" where (values["nominated"] as? NSNumber)?.boolValue == true:
+                if let rtt = number("currentRoundTripTime") { s.rttMS = rtt * 1000 }
+                selectedPair = values
+            case "local-candidate", "remote-candidate":
+                candidates[stat.id] = values
+            default:
+                break
+            }
+        }
+        if let pair = selectedPair {
+            func kind(_ idKey: String) -> (String, String) {
+                let values = (pair[idKey] as? String).flatMap { candidates[$0] }
+                return ((values?["candidateType"] as? String) ?? "", (values?["networkType"] as? String) ?? "")
+            }
+            let local = kind("localCandidateId"), remote = kind("remoteCandidateId")
+            s.local = local.0
+            s.remote = remote.0
+            s.network = local.1
+        }
+        snapshot = s
+    }
+
+    init(snapshot: Snapshot) { self.snapshot = snapshot }
+
+    var summary: String {
+        let s = snapshot
+        let concealedPercent = s.samples > 0 ? s.concealed * 100 / s.samples : 0
+        let bufferMS = s.emitted > 0 ? s.bufferDelay * 1000 / s.emitted : 0
+        let rtt = s.rttMS.map { String(Int($0.rounded())) } ?? "na"
+        return "rx=\(Int(s.received)) lost=\(Int(s.lost)) disc=\(Int(s.discarded)) jit=\(Int(s.jitterMS.rounded()))ms conceal=\(String(format: "%.1f", concealedPercent))% buf=\(Int(bufferMS.rounded()))ms rtt=\(rtt)ms net=\(s.network.isEmpty ? "na" : s.network) path=\(s.local.isEmpty ? "na" : s.local)/\(s.remote.isEmpty ? "na" : s.remote)"
     }
 }
 
