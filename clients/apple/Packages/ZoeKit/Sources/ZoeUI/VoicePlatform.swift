@@ -339,8 +339,8 @@ struct VoiceMediaStats {
         let s = snapshot
         let concealedPercent = s.samples > 0 ? s.concealed * 100 / s.samples : 0
         let bufferMS = s.emitted > 0 ? s.bufferDelay * 1000 / s.emitted : 0
-        let rtt = s.rttMS.map { String(Int($0.rounded())) } ?? "na"
-        return "rx=\(Int(s.received)) lost=\(Int(s.lost)) disc=\(Int(s.discarded)) jit=\(Int(s.jitterMS.rounded()))ms conceal=\(String(format: "%.1f", concealedPercent))% buf=\(Int(bufferMS.rounded()))ms rtt=\(rtt)ms net=\(s.network.isEmpty ? "na" : s.network) path=\(s.local.isEmpty ? "na" : s.local)/\(s.remote.isEmpty ? "na" : s.remote)"
+        let rtt = s.rttMS.map { "\(Int($0.rounded()))ms" } ?? "na"
+        return "rx=\(Int(s.received)) lost=\(Int(s.lost)) disc=\(Int(s.discarded)) jit=\(Int(s.jitterMS.rounded()))ms conceal=\(String(format: "%.1f", concealedPercent))% buf=\(Int(bufferMS.rounded()))ms rtt=\(rtt) net=\(s.network.isEmpty ? "na" : s.network) path=\(s.local.isEmpty ? "na" : s.local)/\(s.remote.isEmpty ? "na" : s.remote)"
     }
 }
 
