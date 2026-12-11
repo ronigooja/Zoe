@@ -8,12 +8,14 @@ public final class ModelMonitorLocalAPI: ObservableObject {
     @Published public private(set) var listenerFailed = false
 
     private var listener: NWListener?
+    private let port: NWEndpoint.Port
+    var boundPort: NWEndpoint.Port? { listener?.port }
     private var connections: [UUID: NWConnection] = [:]
     private var generation = UUID()
     private let headerLimit = 8192
     private let connectionLimit = 16
 
-    public init() {}
+    public init(port: NWEndpoint.Port = 47873) { self.port = port }
 
     public func start(snapshot: @escaping @MainActor (String?) -> Data) {
         guard listener == nil else { return }
@@ -21,7 +23,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
         let generation = UUID()
         self.generation = generation
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 47873)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
         do {
             let listener = try NWListener(using: parameters)
             self.listener = listener
@@ -81,7 +83,7 @@ public final class ModelMonitorLocalAPI: ObservableObject {
                 var data = data
                 if let chunk { data.append(chunk) }
                 if data.range(of: Data("\r\n\r\n".utf8)) != nil {
-                    if let request = ModelMonitorLocalRequest.parse(data) {
+                    if let port = self.listener?.port, let request = ModelMonitorLocalRequest.parse(data, port: port) {
                         self.respond(id, status: "200 OK", body: snapshot(request.component))
                     } else {
                         self.respond(id, status: "400 Bad Request", body: Data())
@@ -115,7 +117,7 @@ enum ModelMonitorLocalRequest {
         let component: String?
     }
 
-    static func parse(_ data: Data) -> Request? {
+    static func parse(_ data: Data, port: NWEndpoint.Port = 47873) -> Request? {
         guard let end = data.range(of: Data("\r\n\r\n".utf8)),
               let text = String(data: data[..<end.lowerBound], encoding: .ascii) else { return nil }
         let lines = text.components(separatedBy: "\r\n")
@@ -144,7 +146,7 @@ enum ModelMonitorLocalRequest {
             if name == "sec-fetch-site" && value.lowercased() != "same-origin" && value.lowercased() != "none" { return nil }
             if name == "host" {
                 hosts += 1
-                if value.lowercased() != "127.0.0.1:47873" { return nil }
+                if value.lowercased() != "127.0.0.1:\(port.rawValue)" { return nil }
             }
         }
         return hosts == 1 ? Request(component: component) : nil

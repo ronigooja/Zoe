@@ -48,34 +48,33 @@ final class ModelMonitorLocalAPITests: XCTestCase {
 
     @MainActor
     func testSocketGetAndStop() async throws {
-        let api = ModelMonitorLocalAPI()
+        let api = ModelMonitorLocalAPI(port: .any)
         api.start { component in Data((component ?? "none").utf8) }
         defer { api.stop() }
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
-        var result: (Data, URLResponse)?
+        var selectedPort: UInt16?
         for _ in 0..<20 {
-            do {
-                result = try await session.data(from: ModelMonitorLocalAPI.url)
-                break
-            } catch {
-                if api.listenerFailed { throw error }
-                try await Task.sleep(nanoseconds: 50_000_000)
-            }
+            if let bound = api.boundPort, bound.rawValue != 0 { selectedPort = bound.rawValue; break }
+            XCTAssertFalse(api.listenerFailed)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
-        let (data, response) = try XCTUnwrap(result)
+        let port = try XCTUnwrap(selectedPort)
+        XCTAssertNotEqual(port, 47873)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/model-monitor"))
+        let (data, response) = try await session.data(from: url)
         let http = try XCTUnwrap(response as? HTTPURLResponse)
         XCTAssertEqual(http.statusCode, 200)
         XCTAssertEqual(String(data: data, encoding: .utf8), "none")
         XCTAssertEqual(http.value(forHTTPHeaderField: "X-Content-Type-Options"), "nosniff")
         XCTAssertEqual(http.value(forHTTPHeaderField: "Cache-Control"), "no-store")
-        let selectedURL = try XCTUnwrap(URL(string: "http://127.0.0.1:47873/v1/model-monitor?component=worker"))
+        let selectedURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/model-monitor?component=worker"))
         let (selected, selectedResponse) = try await session.data(from: selectedURL)
         XCTAssertEqual((selectedResponse as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertEqual(String(data: selected, encoding: .utf8), "worker")
         api.stop()
         do {
-            _ = try await session.data(from: ModelMonitorLocalAPI.url)
+            _ = try await session.data(from: url)
             XCTFail("Listener accepted a request after stop")
         } catch {}
     }
