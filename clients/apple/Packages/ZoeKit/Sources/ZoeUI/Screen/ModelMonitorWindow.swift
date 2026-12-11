@@ -11,7 +11,6 @@ public enum ModelMonitorTab: Hashable, Sendable {
     case component(String)
 }
 
-/// Owns one reusable monitor subscription. It subscribes only while the window is presented and follows the instance's channel.
 @MainActor public final class ModelMonitorModel: ObservableObject {
     @Published public private(set) var status: ModelMonitorStatus = .idle
     @Published public private(set) var visibleEntries: [ModelMonitorEntry] = []
@@ -26,7 +25,6 @@ public enum ModelMonitorTab: Hashable, Sendable {
     @Published public private(set) var callLabels: [String: String] = [:]
 
     private var feed = ModelMonitorFeed()
-    private var presented = false
     private var channel: ModelMonitorChannel?
     private var consumer: Task<Void, Never>?
     private var generation = 0
@@ -39,30 +37,18 @@ public enum ModelMonitorTab: Hashable, Sendable {
         try? feed.localSnapshot(component: component)
     }
 
-    public func present(_ channel: ModelMonitorChannel?) async {
-        presented = true
-        await follow(channel)
-    }
-
-    public func dismiss() async {
-        presented = false
-        await follow(nil)
-    }
-
-    /// Called when the instance's channel changes. A nil or different channel clears all private state first.
     public func follow(_ next: ModelMonitorChannel?) async {
-        guard presented || next == nil else { return }
         if next != nil, next === channel, consumer != nil { return }
         generation += 1
         let current = generation
         await tearDown()
-        guard presented, current == generation, let next else { return }
+        guard current == generation, let next else { return }
         channel = next
         let updates = await next.begin()
-        guard presented, current == generation, channel === next else { return }
+        guard current == generation, channel === next else { return }
         consumer = Task { [weak self] in
             for await update in updates {
-                guard let self, self.generation == current, self.presented, !Task.isCancelled else { return }
+                guard let self, self.generation == current, !Task.isCancelled else { return }
                 self.apply(update)
             }
         }
@@ -195,13 +181,21 @@ public enum ModelMonitorTab: Hashable, Sendable {
 
 public struct ModelMonitorView: View {
     @ObservedObject var model: ModelMonitorModel
+    @ObservedObject var appModel: ZoeAppModel
     private static let bottomID = "model-monitor-bottom"
     private static let scrollSpace = "model-monitor-scroll"
 
-    public init(model: ModelMonitorModel) { self.model = model }
+    public init(model: ModelMonitorModel, appModel: ZoeAppModel) { self.model = model; self.appModel = appModel }
 
     public var body: some View {
         VStack(spacing: 0) {
+            if !appModel.modelMonitorEnabled {
+                HStack {
+                    Text(uiText("Model monitoring is off."))
+                    Spacer()
+                    Button(uiText("Turn On")) { appModel.setModelMonitorEnabled(true) }
+                }.padding(8)
+            }
             // Only actionable states stay in the body; the live state is shown in the window title.
             if let actionText = actionableStatusText {
                 HStack(spacing: 8) {

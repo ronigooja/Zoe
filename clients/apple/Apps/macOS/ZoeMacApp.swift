@@ -20,7 +20,6 @@ struct ZoeMacApp {
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var modelMonitorWindow: NSWindow?
-    private var modelMonitorCloseObserver: NSObjectProtocol?
     private var modelMonitorTitleCancellable: AnyCancellable?
     private let modelMonitor = ModelMonitorModel()
     private let modelMonitorLocalAPI = ModelMonitorLocalAPI()
@@ -84,10 +83,16 @@ struct ZoeMacApp {
         model.onUISurfaceDisplayed = { event, scope in
             try await store.append(scope: scope, id: event.renderedIdempotencyKey, container: event.container, messages: event.messages)
         }
-        // Instance, owner, or credential changes replace the channel; an open monitor follows it or clears.
-        model.$modelMonitorChannel.sink { [weak self] channel in
+        model.$modelMonitorChannel.combineLatest(model.$modelMonitorEnabled).sink { [weak self] channel, enabled in
             guard let self else { return }
-            Task { await self.modelMonitor.follow(channel) }
+            if enabled {
+                self.modelMonitorLocalAPI.start { [weak modelMonitor = self.modelMonitor] component in
+                    modelMonitor?.localSnapshot(component: component) ?? Data(#"{"entries":[],"dropped_shared":0,"dropped_opencode":0}"#.utf8)
+                }
+            } else {
+                self.modelMonitorLocalAPI.stop()
+            }
+            Task { await self.modelMonitor.follow(enabled ? channel : nil) }
         }.store(in: &subscriptions)
         model.$continuousVoiceEnabled.combineLatest(model.$voiceStatus).sink { enabled, status in
             voice.state = enabled ? .on : .off
@@ -187,13 +192,12 @@ struct ZoeMacApp {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    /// Independent of the status menu and the MCP switches. It exists only while the instance has a monitor channel.
     @objc private func showModelMonitor() {
         if modelMonitorWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 480), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             window.title = ModelMonitorView.windowTitle(for: modelMonitor.status)
             window.isReleasedWhenClosed = false
-            window.contentViewController = NSHostingController(rootView: ModelMonitorView(model: modelMonitor))
+            window.contentViewController = NSHostingController(rootView: ModelMonitorView(model: modelMonitor, appModel: model))
             // Attaching the hosting controller resizes the window to its fitted size, so the first-open size is set after attachment.
             let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
             window.contentMinSize = ModelMonitorView.WindowSizing.effectiveMinimumSize(visible: visible)
@@ -203,21 +207,10 @@ struct ZoeMacApp {
             }
             window.center()
             modelMonitorWindow = window
-            modelMonitorCloseObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.modelMonitorLocalAPI.stop()
-                    self?.modelMonitor.clear()
-                }
-                Task { @MainActor [weak self] in await self?.modelMonitor.dismiss() }
-            }
         }
         // A minimized monitor must be restored before it is brought forward. Minimizing posts no willClose, so the subscription is kept.
         if modelMonitorWindow?.isMiniaturized == true { modelMonitorWindow?.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         modelMonitorWindow?.makeKeyAndOrderFront(nil)
-        modelMonitorLocalAPI.start { [weak modelMonitor = self.modelMonitor] component in
-            modelMonitor?.localSnapshot(component: component) ?? Data(#"{"entries":[],"dropped_shared":0,"dropped_opencode":0}"#.utf8)
-        }
-        Task { await modelMonitor.present(model.modelMonitorChannel) }
     }
 }

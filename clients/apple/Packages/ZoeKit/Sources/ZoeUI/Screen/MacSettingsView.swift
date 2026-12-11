@@ -146,8 +146,11 @@ public struct MacSettingsView: View {
                     }
                 }
                 Section {
+                    Toggle(uiText("Enable model monitoring"), isOn: Binding(
+                        get: { model.modelMonitorEnabled },
+                        set: { model.setModelMonitorEnabled($0) }
+                    ))
                     Button(uiText("Model conversation monitor…"), action: openModelMonitor)
-                        .disabled(model.modelMonitorChannel == nil)
                     Text(uiText("Shows live model requests and replies for this instance. Nothing is stored."))
                         .font(.caption).foregroundStyle(.secondary)
                 } header: {

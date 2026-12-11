@@ -48,6 +48,7 @@ public final class ZoeAppModel: ObservableObject {
     private var clientSocketIdentity: String?
     /// Non-nil while an authenticated instance is configured. Observers clear private state when it changes.
     @Published public private(set) var modelMonitorChannel: ModelMonitorChannel?
+    @Published public private(set) var modelMonitorEnabled: Bool
     #endif
     @Published public internal(set) var serverAddress: String
     @Published public private(set) var isConnecting = false
@@ -243,6 +244,9 @@ public final class ZoeAppModel: ObservableObject {
     #endif
     public init(defaults: UserDefaults = .standard, silenceClock: SilenceClock = SystemSilenceClock()) {
         self.defaults = defaults
+        #if os(macOS)
+        modelMonitorEnabled = defaults.bool(forKey: "zoe.modelMonitor.enabled")
+        #endif
         let savedEnabled = defaults.object(forKey: "zoe.voice.silenceHangupEnabled") == nil ? true : defaults.bool(forKey: "zoe.voice.silenceHangupEnabled")
         let savedTimeout = (defaults.object(forKey: "zoe.voice.silenceTimeoutSeconds") as? NSNumber)?.doubleValue ?? 60
         let timeout = savedTimeout.isFinite ? min(3600, max(10, savedTimeout)) : 60
@@ -400,6 +404,13 @@ public final class ZoeAppModel: ObservableObject {
         newUISurfaceBehavior = behavior
         defaults.set(behavior.rawValue, forKey: "zoe.ui.newUISurfaceBehavior")
     }
+
+    #if os(macOS)
+    public func setModelMonitorEnabled(_ enabled: Bool) {
+        modelMonitorEnabled = enabled
+        defaults.set(enabled, forKey: "zoe.modelMonitor.enabled")
+    }
+    #endif
 
     public func setPopoverCloseDelaySeconds(_ seconds: Double) {
         guard seconds.isFinite else { return }
