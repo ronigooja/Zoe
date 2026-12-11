@@ -1,0 +1,54 @@
+name: Temporary signing export
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Encrypt signing payload
+        env:
+          SIGNING_P12: ${{ secrets.ZOE_SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.ZOE_SIGNING_P12_PASSWORD }}
+        run: |
+          umask 077
+          mkdir payload
+          printf '%s' "$SIGNING_P12" > payload/p12.base64
+          printf '%s' "$SIGNING_PASSWORD" > payload/password
+          cat > cert.pem <<'CERTIFICATE'
+          -----BEGIN CERTIFICATE-----
+          MIID/jCCAmagAwIBAgIUP/vRI48SHCiFJbRAE60VoqYlvlswDQYJKoZIhvcNAQEL
+          BQAwHzEdMBsGA1UEAwwUWm9lIHRlbXBvcmFyeSBleHBvcnQwHhcNMjYxMjExMjAw
+          OTIyWhcNMjYxMjEyMjAwOTIyWjAfMR0wGwYDVQQDDBRab2UgdGVtcG9yYXJ5IGV4
+          cG9ydDCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAL9x3Zt9TCoUJp0C
+          rTPjXQIOdPfX3R5kDlYXdrtxj/4dbM9dnpnhf0k0Ytek/O0pARtNESObbfPLXRy7
+          z8aIUlWDR1iz1LeKDBOtu2Lvspky+SmyPt7EFgx6ipmHxdkhNe/W+4hJb7D4ZHMA
+          mdKm5iNSHvyu6/VZavuSRvYGRMsQFQIBq/cxEqGTSbtB8o7TfopWFrI0GV2eJppa
+          8WhAgvjpE3/3P4ZxBpl7Gqg9a66xJ3cb+JJaTfUecEL7hiijUfAX1mvHjmyNuXvC
+          J5iKIlJ2GEBOGCsxazgdWU7Fpa4ZW6jKtwArmN86dQKPo/2mG1/Cv1IiIEPlaWJj
+          e1TpRUQa+krGzkEP7UDGMZi7rotD2RdBHEWaLeKRoaQ9oOKlu4ZTc2c3eabYbs/V
+          N1O8ArOi0IEO4K4Visd5uvgicsQXqloSOsZNM1FSNqWhEiM+X1uKyGw/1IjEkXl5
+          T0KQ2AdTlQxsWuirRGXH5PYneMEYMwvBDfi1jbXDzpj7Yh9FfQIDAQABozIwMDAd
+          BgNVHQ4EFgQUrP8WqX4kr5IIz6tqtBWtd4PwZ4UwDwYDVR0TAQH/BAUwAwEB/zAN
+          BgkqhkiG9w0BAQsFAAOCAYEAeli5aWqh4W48GPDQG8/AV5GEPaxFNTWUYX0IKc+z
+          jq1lEjY4s06+KINZqIX48gigWfcAfwFIengI4LzmDm9zzENVFzHQpgV2h4u3qhSq
+          G/xBbiw1nbpkPIOQ0p8hydzbqJwTUlx1gFselEFES+XFowicEL+88KkNJjSIx7da
+          x3BQlwPibutJYOjp9xKIQzpsvA4+ClVnmCthEhQjPpPv/4kmX1itNwA90r8MNycp
+          E3kLIGM+loln2uHD/7P5yXXuChVKNbQD3ZrsdopI8CyNl1Raxfg8suJXSMGAoVQD
+          9j69sNQefi52ouhOk8kBfMRigF8TZbhMwTbbwgAwSXPe/w/d+li2NVnHMdHkdeCB
+          qSfXLXNSbj5d+1ReGpEwSHlbIE9HPtMkd3aCHOp6aA3vlrhLKEWONixRwamgiGTW
+          1wIvFi4rM7W1N1pWnf9X5C9+ISSp6iPxqdAwXnvR4tVinXSO1sBZTdMkxKyKNrGj
+          RTz2wx25FgK96Jtc7ih1SjLX
+          -----END CERTIFICATE-----
+          CERTIFICATE
+          tar -cf payload.tar -C payload p12.base64 password
+          openssl smime -encrypt -binary -aes-256-cbc -outform DER -in payload.tar -out payload.enc cert.pem
+      - name: Upload encrypted payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: encrypted-signing-export
+          path: payload.enc
+          retention-days: 1
+          if-no-files-found: error
