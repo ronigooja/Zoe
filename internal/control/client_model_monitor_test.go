@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,7 @@ func TestModelMonitorChunksOnlyOversizedEventsAndPreservesDeduction(t *testing.T
 	second := modelmonitor.RequestMessage{Role: "assistant", Text: "partial😀"}
 	request := monitorSpanEvent("conversation", true, first, second)
 	request.ConversationStart = true
+	request.IncompleteReasons = []string{"opaque_reasoning", "attachment_rejected"}
 	modelmonitor.Publish(request)
 	request.ConversationStart = false
 	modelmonitor.Publish(request)
@@ -95,7 +97,7 @@ func TestModelMonitorChunksOnlyOversizedEventsAndPreservesDeduction(t *testing.T
 	}
 	delta := monitorSpanEvent("conversation", true, second)
 	e := assertMonitorBody(t, f["event"], delta.Payload, "界")
-	if len(e.RequestSpans) != 1 || e.RequestSpans[0] != delta.RequestSpans[0] || !e.Truncated || !e.Incomplete || e.ConversationStart {
+	if len(e.RequestSpans) != 1 || e.RequestSpans[0] != delta.RequestSpans[0] || !e.Truncated || !e.Incomplete || e.ConversationStart || !slices.Equal(e.IncompleteReasons, request.IncompleteReasons) {
 		t.Fatal("deduction after a chunked baseline changed metadata or flags")
 	}
 }

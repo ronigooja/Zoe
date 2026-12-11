@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -374,5 +375,48 @@ func TestCleanOpenCodeIncompleteReasons(t *testing.T) {
 	got := cleanOpenCodeIncompleteReasons(input)
 	if len(got) != 8 || got[0] != "opaque_reasoning" || got[1] != "unsupported_structure" || got[7] != "attachment_rejected" {
 		t.Fatalf("unexpected reasons: %v", got)
+	}
+}
+
+func TestOpenCodeIncompleteReasonsIngress(t *testing.T) {
+	base, key, ingress := openCodeObservationSocketFixture(t)
+	c := dialClientSocket(t, base, key, "")
+	writeClientSocket(t, c, `{"channel":"model_monitor","type":"subscribe","subscription_id":"sub","include_opencode_context":true}`)
+	_ = readClientSocket(t, c)
+	lease := ingress("GET", nil)
+	var caps map[string]json.RawMessage
+	var in openCodeObservation
+	if json.Unmarshal(lease.Body.Bytes(), &caps) != nil || string(caps["supports_incomplete_reasons"]) != "true" || json.Unmarshal(lease.Body.Bytes(), &in) != nil {
+		t.Fatal("missing reasons capability")
+	}
+	in.CallID, in.Type, in.Text, in.Incomplete = strings.Repeat("a", 32), "request", "x", true
+	cases := []struct{ input, want []string }{
+		{[]string{"opaque_reasoning", "unsupported_structure"}, []string{"opaque_reasoning", "unsupported_structure"}},
+		{[]string{"unknown", "opaque_reasoning", "opaque_reasoning"}, []string{"opaque_reasoning"}},
+		{[]string{"source_unavailable", "unsupported_structure", "opaque_reasoning", "previous_context_reference", "attachment_unavailable", "attachment_omitted", "unfinished_content", "attachment_rejected", "future_reason", "opaque_reasoning"}, []string{"source_unavailable", "unsupported_structure", "opaque_reasoning", "previous_context_reference", "attachment_unavailable", "attachment_omitted", "unfinished_content", "attachment_rejected"}},
+	}
+	for _, tc := range cases {
+		in.IncompleteReasons = tc.input
+		data, _ := json.Marshal(in)
+		if w := ingress("POST", data); w.Code != 204 {
+			t.Fatalf("POST: %d", w.Code)
+		}
+		f := readClientSocket(t, c)
+		var event modelmonitor.Event
+		if json.Unmarshal(f["event"], &event) != nil || !slices.Equal(event.IncompleteReasons, tc.want) || !event.Incomplete {
+			t.Fatal("ingress reasons not preserved and validated")
+		}
+	}
+	in.IncompleteReasons = nil
+	in.Text = "[Image attachment]"
+	in.Attachments = json.RawMessage(`[{"kind":"image","start":0,"end":18,"data":"invalid"}]`)
+	data, _ := json.Marshal(in)
+	if w := ingress("POST", data); w.Code != 204 {
+		t.Fatalf("attachment POST: %d", w.Code)
+	}
+	f := readClientSocket(t, c)
+	var event modelmonitor.Event
+	if json.Unmarshal(f["event"], &event) != nil || !event.Incomplete || !slices.Equal(event.IncompleteReasons, []string{"attachment_rejected"}) {
+		t.Fatal("attachment rejection reason missing")
 	}
 }

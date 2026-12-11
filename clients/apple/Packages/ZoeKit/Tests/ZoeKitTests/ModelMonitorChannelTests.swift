@@ -261,6 +261,30 @@ final class ModelMonitorChannelTests: XCTestCase {
         XCTAssertTrue(buffer.entries.isEmpty)
     }
 
+    func testIncompleteReasonsWireAndSnapshot() async throws {
+        let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
+        let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })
+        let channel = await ModelMonitorChannel.attach(to: transport)
+        var updates = await channel.begin().makeAsyncIterator()
+        _ = await updates.next()
+        try await awaitFixture(socket, .sent(1))
+        let id = try subscriptionID(in: await socket.sent[0], type: "subscribe")
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"subscribed","subscription_id":"\#(id)"}"#.utf8))
+        _ = await updates.next()
+        await socket.push(Data(#"{"channel":"model_monitor","type":"event","subscription_id":"\#(id)","sequence":1,"event":{"component":"opencode_context","call_id":"a","time":"2026-11-18T10:00:00Z","type":"request","payload":{"text":"x"},"incomplete":true,"incomplete_reasons":["opaque_reasoning","future_reason","attachment_rejected"]}}"#.utf8))
+        guard case let .entry(entry) = try await next(&updates), case let .event(event) = entry.kind else { return XCTFail("expected event") }
+        let reasons = ["opaque_reasoning", "future_reason", "attachment_rejected"]
+        XCTAssertTrue(event.incomplete)
+        XCTAssertEqual(event.incompleteReasons, reasons)
+        var feed = ModelMonitorFeed()
+        feed.append(entry)
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot()) as? [String: Any])
+        let record = try XCTUnwrap((snapshot["entries"] as? [[String: Any]])?.first)
+        XCTAssertEqual(record["incomplete_reasons"] as? [String], reasons)
+        await channel.stop()
+    }
+
     func testConsecutiveBodiesAreDeliveredAsReceivedWithoutClientFiltering() async throws {
         let socket = FixtureMCPSocket(), plan = SocketPlan([socket]), clock = ManualMCPClock()
         let transport = ClientWebSocketTransport(api: try mcpTestAPI(), clock: clock, factory: { plan.make($0) })

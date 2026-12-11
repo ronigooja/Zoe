@@ -732,3 +732,53 @@ test("request incomplete reasons are fixed and ordered", () => {
   for (const [body, reason] of fixtures) assert.ok(requestCapture(body).incompleteReasons.includes(reason), reason)
   assert.deepEqual(requestCapture({ input: [{ type: "reasoning" }, { type: "reasoning" }] }).incompleteReasons, ["opaque_reasoning"])
 })
+
+test("incomplete reason metadata is negotiated and posted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "zoe-reason-test-"))
+  const token = join(dir, "token")
+  const oldFetch = globalThis.fetch
+  const savedURL = process.env.ZOE_OPENCODE_OBSERVATION_URL
+  const savedToken = process.env.ZOE_RUNNER_TOKEN_FILE
+  let cleanup
+  try {
+    await writeFile(token, "fixture-only")
+    process.env.ZOE_OPENCODE_OBSERVATION_URL = "https://example.invalid"
+    process.env.ZOE_RUNNER_TOKEN_FILE = token
+    const hooks = new Map()
+    let deliver
+    globalThis.fetch = async (url, options) => {
+      if (options.method !== "POST") return Response.json({ boot: "boot", generation: 1, run_id: "run", attempt_id: "attempt", fence: 1, conversation_metadata: true, supports_attachments: true, ...(!url.includes("/legacy/") ? { supports_incomplete_reasons: true } : {}) })
+      deliver(JSON.parse(options.body))
+      return new Response(null, { status: 204 })
+    }
+    cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, agent: { get: async () => ({ data: {} }) } })
+    const cases = [
+      ["source_unavailable", "{"],
+      ["unsupported_structure", JSON.stringify({ input: [{ type: "unknown" }] })],
+      ["opaque_reasoning", JSON.stringify({ input: [{ type: "reasoning" }] })],
+      ["previous_context_reference", JSON.stringify({ previous_response_id: "ref", input: "x" })],
+      ["attachment_unavailable", JSON.stringify({ input: [{ type: "image" }] })],
+      ["attachment_omitted", JSON.stringify({ input: [{ type: "image" }] })],
+      ["unfinished_content", JSON.stringify({ input: [{ role: "user", content: "x", status: "in_progress" }] })],
+    ]
+    for (const [index, [reason, frame]] of cases.entries()) {
+      const posted = new Promise(resolve => { deliver = resolve })
+      hooks.get("experimental.ws.send")({ sessionID: `reason-${index}`, kind: "primary", model: { providerID: "test", id: "model" }, frame })
+      const body = await posted
+      assert.equal(body.incomplete, true, reason)
+      assert.ok(body.incomplete_reasons.includes(reason), reason)
+      assert.equal(new Set(body.incomplete_reasons).size, body.incomplete_reasons.length)
+    }
+    const legacy = new Promise(resolve => { deliver = resolve })
+    hooks.get("experimental.ws.send")({ sessionID: "legacy", kind: "primary", model: { providerID: "test", id: "model" }, frame: JSON.stringify({ input: [{ type: "reasoning" }] }) })
+    const body = await legacy
+    assert.equal(body.incomplete, true)
+    assert.equal(body.incomplete_reasons, undefined)
+  } finally {
+    await cleanup?.()
+    globalThis.fetch = oldFetch
+    if (savedURL === undefined) delete process.env.ZOE_OPENCODE_OBSERVATION_URL; else process.env.ZOE_OPENCODE_OBSERVATION_URL = savedURL
+    if (savedToken === undefined) delete process.env.ZOE_RUNNER_TOKEN_FILE; else process.env.ZOE_RUNNER_TOKEN_FILE = savedToken
+    await rm(dir, { recursive: true, force: true })
+  }
+})

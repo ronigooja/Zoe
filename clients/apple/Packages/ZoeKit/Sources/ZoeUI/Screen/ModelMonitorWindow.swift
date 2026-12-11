@@ -575,22 +575,6 @@ private struct ModelMonitorEventRow: View {
         }
     }
 
-    private var incompleteReasonNames: [String] {
-        event.incompleteReasons.compactMap { code in
-            switch code {
-            case "source_unavailable": return uiText("source unavailable")
-            case "unsupported_structure": return uiText("unsupported structure")
-            case "opaque_reasoning": return uiText("opaque reasoning")
-            case "previous_context_reference": return uiText("previous context reference")
-            case "attachment_unavailable": return uiText("attachment unavailable")
-            case "attachment_omitted": return uiText("attachment omitted")
-            case "unfinished_content": return uiText("unfinished content")
-            case "attachment_rejected": return uiText("attachment rejected")
-            default: return nil
-            }
-        }
-    }
-
     @ViewBuilder private var notices: some View {
         let source = workerSourceLabel
         if event.truncated || event.incomplete || source != nil {
@@ -604,8 +588,8 @@ private struct ModelMonitorEventRow: View {
                 } else if event.incomplete {
                     Label(uiText("Incomplete at source"), systemImage: "questionmark.circle")
                         .foregroundStyle(.orange)
-                    if !incompleteReasonNames.isEmpty {
-                        Text(incompleteReasonNames.joined(separator: ", ")).foregroundStyle(.secondary)
+                    if !modelMonitorIncompleteReasonNames(event.incompleteReasons).isEmpty {
+                        Text(modelMonitorIncompleteReasonNames(event.incompleteReasons).joined(separator: ", ")).foregroundStyle(.secondary)
                     }
                 }
             }
