@@ -21,24 +21,31 @@ public struct MacSettingsView: View {
         TabView {
             Form {
                 Section("Voice") {
-                    if let config = model.voiceConfig {
-                        Picker("Voice", selection: Binding(
-                            get: { model.preferredVoice ?? "" },
-                            set: { model.setPreferredVoice($0.isEmpty ? nil : $0) }
-                        )) {
-                            Text("Gateway default").tag("")
-                            ForEach(config.voices) { voice in Text(voice.name).tag(voice.id) }
-                            if let saved = model.preferredVoice, !config.voices.contains(where: { $0.id == saved }) {
-                                Text("Saved voice unavailable").tag(saved)
+                    LabeledContent("Voice") {
+                        HStack {
+                            Picker("Voice", selection: Binding(
+                                get: { model.preferredVoice ?? "" },
+                                set: { model.setPreferredVoice($0.isEmpty ? nil : $0) }
+                            )) {
+                                if let config = model.voiceConfig {
+                                    Text("Gateway default").tag("")
+                                    ForEach(config.voices) { voice in Text(voice.name).tag(voice.id) }
+                                    if let saved = model.preferredVoice, !config.voices.contains(where: { $0.id == saved }) {
+                                        Text("Saved voice unavailable").tag(saved)
+                                    }
+                                } else {
+                                    Text("Connect to load available voices.").tag("")
+                                }
+                            }
+                            .labelsHidden()
+                            .disabled(model.voiceConfig == nil)
+                            if model.isLoadingGeneralVoiceConfig {
+                                ProgressView().controlSize(.small)
                             }
                         }
-                        Text("Applies to new calls. Unavailable voices use the gateway default.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if model.isLoadingGeneralVoiceConfig {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Connect to load available voices.").foregroundStyle(.secondary)
                     }
+                    Text("Applies to new calls. Unavailable voices use the gateway default.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section {
                     Toggle(isOn: Binding(
@@ -47,6 +54,7 @@ public struct MacSettingsView: View {
                     )) {
                         Text("Hang up after silence", bundle: .module)
                     }
+                    .toggleStyle(.switch)
                     if model.silenceHangupEnabled {
                         TextField(uiText("Silence timeout (seconds)"), text: $silenceSeconds)
                             .onSubmit { applySilenceSeconds() }
@@ -153,6 +161,7 @@ public struct MacSettingsView: View {
                                 get: { model.modelMonitorEnabled },
                                 set: { model.setModelMonitorEnabled($0) }
                             ))
+                            .toggleStyle(.switch)
                             .labelsHidden()
                         }
                     }

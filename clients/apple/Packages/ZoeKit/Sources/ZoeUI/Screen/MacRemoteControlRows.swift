@@ -69,6 +69,7 @@ private struct MacRemoteControlRow: View {
                 )) {
                     Text(String(format: uiText("Enable %@"), row.title))
                 }
+                .toggleStyle(.switch)
                 .disabled(row.status == .starting)
                 Spacer()
                 Text(statusText)
@@ -123,6 +124,7 @@ private struct MacRemoteControlRow: View {
                 )) {
                     Text("Use real mouse and keyboard (headed)", bundle: .module)
                 }
+                .toggleStyle(.switch)
                 Text("Headed mode moves your real mouse and takes keyboard focus.", bundle: .module)
                     .font(.caption).foregroundStyle(.secondary)
             }
