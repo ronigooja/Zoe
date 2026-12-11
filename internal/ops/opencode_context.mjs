@@ -826,7 +826,7 @@ export default {
         !(body.contents != null && (body.messages != null || body.input != null || body.instructions != null)) &&
         !(Array.isArray(body.messages) && (body.input != null || body.instructions != null))
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
-        call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined, undefined, captured?.incompleteReasons ?? ["source_unavailable"])
+        call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined, undefined, captured ? (captured.incompleteReasons ?? []) : ["source_unavailable"])
     }
     try {
       await ctx.session.hook("context", event => {

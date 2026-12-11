@@ -3,6 +3,15 @@ import XCTest
 @testable import ZoeKit
 
 final class ModelMonitorLocalSnapshotTests: XCTestCase {
+    func testIncompleteReasonsSnapshotParity() throws {
+        let reasons = ["opaque_reasoning", "future_reason"]
+        let event = ModelMonitorEvent(component: "opencode_context", callID: "fixture", time: nil, kind: .request, payload: nil, truncated: false, incomplete: true, contextSources: [], incompleteReasons: reasons)
+        var feed = ModelMonitorFeed()
+        feed.append(ModelMonitorEntry(id: 1, kind: .event(event)))
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot()) as? [String: Any])
+        let entry = try XCTUnwrap((snapshot["entries"] as? [[String: Any]])?.first)
+        XCTAssertEqual(entry["incomplete_reasons"] as? [String], reasons)
+    }
     func testUsageDisplayCopyAndSnapshotParity() throws {
         let json = Data(#"{"text":"ok","usage":{"input_tokens":12,"details":{"cached_tokens":3},"unknown":null}}"#.utf8)
         let payload = try JSONDecoder().decode(JSONValue.self, from: json)
