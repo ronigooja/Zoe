@@ -21,27 +21,30 @@ public struct MacSettingsView: View {
         TabView {
             Form {
                 Section("Voice") {
-                    LabeledContent("Voice") {
-                        HStack {
-                            Picker("Voice", selection: Binding(
-                                get: { model.preferredVoice ?? "" },
-                                set: { model.setPreferredVoice($0.isEmpty ? nil : $0) }
-                            )) {
-                                if let config = model.voiceConfig {
-                                    Text("Gateway default").tag("")
-                                    ForEach(config.voices) { voice in Text(voice.name).tag(voice.id) }
-                                    if let saved = model.preferredVoice, !config.voices.contains(where: { $0.id == saved }) {
-                                        Text("Saved voice unavailable").tag(saved)
-                                    }
-                                } else {
-                                    Text("Connect to load available voices.").tag("")
+                    LabeledContent {
+                        Picker("Voice", selection: Binding(
+                            get: { model.preferredVoice ?? "" },
+                            set: { model.setPreferredVoice($0.isEmpty ? nil : $0) }
+                        )) {
+                            if let config = model.voiceConfig {
+                                Text("Gateway default").tag("")
+                                ForEach(config.voices) { voice in Text(voice.name).tag(voice.id) }
+                                if let saved = model.preferredVoice, !config.voices.contains(where: { $0.id == saved }) {
+                                    Text("Saved voice unavailable").tag(saved)
                                 }
+                            } else {
+                                Text("Connect to load available voices.").tag("")
                             }
-                            .labelsHidden()
-                            .disabled(model.voiceConfig == nil)
-                            if model.isLoadingGeneralVoiceConfig {
-                                ProgressView().controlSize(.small)
-                            }
+                        }
+                        .labelsHidden()
+                        .disabled(model.voiceConfig == nil)
+                    } label: {
+                        HStack {
+                            Text("Voice")
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 16, height: 16)
+                                .opacity(model.isLoadingGeneralVoiceConfig ? 1 : 0)
                         }
                     }
                     Text("Applies to new calls. Unavailable voices use the gateway default.")
