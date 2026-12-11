@@ -179,6 +179,30 @@ final class UISurfaceHistoryStoreTests: XCTestCase {
         XCTAssertEqual(UISurfaceHistoryTitle.make(from: empty), "Untitled")
     }
 
+    func testSearchMatchesDisplayTextButNotMetadata() async throws {
+        let store = UISurfaceHistoryStore(root: root)
+        let content = try JSONDecoder().decode([A2uiMessage].self, from: Data("""
+        [{"version":"v0.9","updateComponents":{"surfaceId":"s","components":[
+          {"id":"secretidentifier","component":"Text","text":"Café heading","variant":"h2"},
+          {"id":"other","component":"CheckBox","label":"Hidden detail","value":true},
+          {"id":"image","component":"Image","url":"https://example.invalid/secretimage"}]}}]
+        """.utf8))
+        try await store.append(scope: scope, id: "one", container: .window, messages: content)
+        let candidates = try await store.searchEntries(scope: scope)
+        let entry = try XCTUnwrap(candidates.first)
+        for term in ["CAFE", "DETAIL"] {
+            let matched = await store.matches(scope: scope, entry: entry, query: term)
+            XCTAssertTrue(matched)
+        }
+        for term in ["missing", "secretidentifier", "secretimage", "CheckBox", "h2"] {
+            let matched = await store.matches(scope: scope, entry: entry, query: term)
+            XCTAssertFalse(matched)
+        }
+        try await store.delete(scope: scope, id: entry.id)
+        let matched = await store.matches(scope: scope, entry: entry, query: "cafe")
+        XCTAssertFalse(matched)
+    }
+
     private func indexURL() throws -> URL {
         try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
             .compactMap { $0 as? URL }.first { $0.lastPathComponent == "index.json" })

@@ -42,6 +42,7 @@ UI-only content requiring research must obtain task execution through the task p
 - Durable ACK and feedback dedupe by presentation identity/revision.
 - Durable command receipt and task/question entry; preserve submitted full value.
 - Delete non-input documents after their revision-bound render ACK, success or failure. Retain task-question and conversation-text input documents while their binding is current; delete them after input or when the question becomes stale. Client-local History is independent.
+- Mac History searches saved records in the authenticated instance by case- and diacritic-insensitive substring of their displayed text. Results retain newest-first order and support opening and deletion; clearing the query restores the unfiltered list.
 - Durable/recoverable cursor and presentation/result identities.
 - Durable conversation-text command receipt and pending text keyed by the command identity. Duplicate submission neither duplicates delivery nor overwrites the stored text.
 

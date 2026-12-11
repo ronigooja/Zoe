@@ -12,12 +12,17 @@ import ZoeKit
     @Published public private(set) var hasMore = false
     @Published public private(set) var selected: UISurfaceHistoryRecord?
     @Published public var notice: String?
+    @Published public var query = "" { didSet { scheduleSearch() } }
+    @Published public private(set) var searching = false
 
     private let store: UISurfaceHistoryStore
     private let scope: () -> UISurfaceHistoryScope?
     private var loading = false
     /// A reload starts a new generation; results from an older generation are discarded.
     private var generation = 0
+    private var searchTask: Task<Void, Never>?
+    private var results: [UISurfaceHistoryEntry] = []
+    private var isSearch: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     public init(store: UISurfaceHistoryStore, scope: @escaping () -> UISurfaceHistoryScope?) {
         self.store = store
@@ -25,14 +30,71 @@ import ZoeKit
     }
 
     public func reload() async {
+        searchTask?.cancel()
         generation += 1
         entries = []
         hasMore = false
         loading = false
+        results = []
+        searching = false
+        if isSearch {
+            await search(generation: generation)
+            return
+        }
         await loadNextPage()
     }
 
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        generation += 1
+        let current = generation
+        entries = []
+        results = []
+        hasMore = false
+        loading = false
+        searching = isSearch
+        searchTask = Task {
+            if isSearch {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, current == generation else { return }
+                await search(generation: current)
+            } else {
+                await loadNextPage()
+            }
+        }
+    }
+
+    private func search(generation current: Int) async {
+        guard let scope = scope() else { searching = false; return }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searching = true
+        do {
+            let candidates = try await store.searchEntries(scope: scope)
+            var matches: [UISurfaceHistoryEntry] = []
+            for entry in candidates {
+                guard !Task.isCancelled, current == generation else { return }
+                if await store.matches(scope: scope, entry: entry, query: term) { matches.append(entry) }
+                await Task.yield()
+            }
+            guard !Task.isCancelled, current == generation else { return }
+            results = matches
+            entries = Array(matches.prefix(UISurfaceHistoryStore.pageSize))
+            hasMore = entries.count < matches.count
+            searching = false
+        } catch {
+            guard current == generation else { return }
+            searching = false
+            notice = uiText("History could not be read.")
+        }
+    }
+
     public func loadNextPage() async {
+        if isSearch {
+            let end = min(entries.count + UISurfaceHistoryStore.pageSize, results.count)
+            if entries.count < end { entries += results[entries.count..<end] }
+            hasMore = end < results.count
+            return
+        }
         guard let scope = scope(), !loading, hasMore || entries.isEmpty else { return }
         loading = true
         let current = generation
@@ -65,7 +127,7 @@ import ZoeKit
         guard let scope = scope() else { return }
         do {
             try await store.delete(scope: scope, id: entry.id)
-            entries.removeAll { $0.id == entry.id }
+            if isSearch { await reload() } else { entries.removeAll { $0.id == entry.id } }
         } catch {
             notice = uiText("This history entry could not be deleted.")
         }
@@ -119,15 +181,20 @@ public struct UISurfaceHistoryView: View {
 
     private var list: some View {
         VStack(spacing: 0) {
+            TextField(uiText("Search history"), text: $model.query)
+                .textFieldStyle(.roundedBorder)
+                .padding(8)
             HStack {
                 Spacer()
                 SwiftUI.Button(uiText("Clear All…")) { confirmingClear = true }
-                    .disabled(model.entries.isEmpty)
+                    .disabled(model.entries.isEmpty && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(8)
             Divider()
-            if model.entries.isEmpty {
-                Text(uiText("No history yet.")).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            if model.searching {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.entries.isEmpty {
+                Text(uiText(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No history yet." : "No matches.")).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {

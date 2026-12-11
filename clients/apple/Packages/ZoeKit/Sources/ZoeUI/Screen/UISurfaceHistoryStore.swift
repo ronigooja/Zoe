@@ -134,6 +134,39 @@ public actor UISurfaceHistoryStore {
         return Page(entries: Array(entries[start..<end]), hasMore: end < entries.count)
     }
 
+    public func searchEntries(scope: UISurfaceHistoryScope) throws -> [UISurfaceHistoryEntry] {
+        try loadIndex(scope)
+    }
+
+    public func matches(scope: UISurfaceHistoryScope, entry: UISurfaceHistoryEntry, query: String) -> Bool {
+        guard let data = try? Data(contentsOf: folder(for: scope).appendingPathComponent(entry.fileName)),
+              let record = try? Self.decoder().decode(UISurfaceHistoryRecord.self, from: data) else { return false }
+        func contains(_ text: String) -> Bool {
+            text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        if contains(record.title) { return true }
+        func textMatches(_ value: AnyCodable) -> Bool {
+            switch value {
+            case .string(let text): return contains(text)
+            case .array(let values): return values.contains(where: textMatches)
+            case .dictionary(let values):
+                return values.contains { key, value in
+                    ["text", "label", "title", "description", "placeholder", "hint"].contains(key) && textMatches(value)
+                }
+            default: return false
+            }
+        }
+        for message in record.messages {
+            guard case let .updateComponents(payload) = message else { continue }
+            for component in payload.components {
+                for (key, value) in component.properties where ["text", "label", "title", "description", "placeholder", "hint", "options"].contains(key) {
+                    if textMatches(value) { return true }
+                }
+            }
+        }
+        return false
+    }
+
     public func record(scope: UISurfaceHistoryScope, id: String) throws -> UISurfaceHistoryRecord {
         guard let entry = try loadIndex(scope).first(where: { $0.id == id }) else { throw UISurfaceHistoryError.notFound }
         let data = try Data(contentsOf: folder(for: scope).appendingPathComponent(entry.fileName))
