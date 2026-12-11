@@ -159,10 +159,12 @@ struct ZoeMacApp {
 
     @objc private func showHistory() {
         if historyWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 480), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 640), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.title = "History"
             window.isReleasedWhenClosed = false
             window.contentViewController = NSHostingController(rootView: UISurfaceHistoryView(model: historyModel))
+            window.contentMinSize = NSSize(width: 520, height: 400)
+            window.setContentSize(NSSize(width: 720, height: 640))
             window.center()
             historyWindow = window
         } else {

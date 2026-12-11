@@ -177,7 +177,7 @@ public struct UISurfaceHistoryView: View {
                 list
             }
         }
-        .frame(minWidth: 360, minHeight: 300)
+        .frame(minWidth: 520, minHeight: 400)
         .task { await model.reload() }
         .alert(uiText("Clear all history?"), isPresented: $confirmingClear) {
             SwiftUI.Button(uiText("Clear All"), role: .destructive) { Task { await model.clearAll() } }
@@ -189,11 +189,10 @@ public struct UISurfaceHistoryView: View {
 
     private var list: some View {
         VStack(spacing: 0) {
-            TextField(uiText("Search history"), text: $model.query)
-                .textFieldStyle(.roundedBorder)
-                .padding(8)
             HStack {
-                Spacer()
+                TextField(uiText("Search history"), text: $model.query)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: .infinity)
                 SwiftUI.Button(uiText("Clear All…")) { confirmingClear = true }
                     .disabled(model.entries.isEmpty && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
