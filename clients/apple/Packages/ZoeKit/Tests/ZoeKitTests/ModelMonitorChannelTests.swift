@@ -336,7 +336,6 @@ final class ModelMonitorChannelTests: XCTestCase {
         XCTAssertEqual(buffer.visibleEntries(component: "worker").map(\.id), [2, 3])
     }
 
-    /// An OpenCode flood must not evict, count against, or relabel Overview or Worker. Gaps stay visible in every view.
     private func chunkFrames(_ frame: Data, id: String, pieces: Int) -> [Data] {
         let size = (frame.count + pieces - 1) / pieces
         return stride(from: 0, to: frame.count, by: size).map { start in
@@ -376,10 +375,12 @@ final class ModelMonitorChannelTests: XCTestCase {
         }
         XCTAssertEqual(reassembled.callID, "big")
         XCTAssertEqual(reassembled.payloadText?.count, 40_000)
+        XCTAssertEqual(reassembled.payloadByteCount, 40_011)
 
         await socket.push(event(id, sequence: 2, callID: "after"))
         let after = try await next(&updates)
-        XCTAssertTrue(after.isEvent)
+        guard case let .entry(afterEntry) = after, case let .event(afterEvent) = afterEntry.kind else { return XCTFail("expected event") }
+        XCTAssertEqual(afterEvent.payloadByteCount, ModelMonitorPayloadBytes.count(event(id, sequence: 2, callID: "after")))
         await channel.stop()
     }
 

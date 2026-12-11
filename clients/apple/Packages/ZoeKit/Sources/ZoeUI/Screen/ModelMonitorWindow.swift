@@ -137,8 +137,9 @@ public enum ModelMonitorTab: Hashable, Sendable {
             status = next
         case let .entry(entry):
             feed.append(entry)
-            countUnseen(entry)
-            if isVisible(entry) {
+            let retained = feed.contains(id: entry.id)
+            if retained { countUnseen(entry) }
+            if retained && isVisible(entry) {
                 // Empty tab and first entry: a visible append starts following from the end.
                 if visibleEntries.isEmpty { scrollFollow.reset() }
                 scrollFollow.noteAppend()

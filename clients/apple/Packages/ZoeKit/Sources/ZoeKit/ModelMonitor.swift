@@ -158,6 +158,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let time: Date?
     public let kind: ModelMonitorEventKind
     public let payload: JSONValue?
+    public private(set) var payloadByteCount: Int
     public let truncated: Bool
     public let conversationID: String?
     /// Affirmative fresh-context marker. `false` only means not known to be fresh, never that the context continued.
@@ -178,12 +179,13 @@ public struct ModelMonitorEvent: Equatable, Sendable {
 
     init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
          conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-         requestSpans: [ModelMonitorSpan]? = nil, contextSources: [ModelMonitorContextSource]) {
+         requestSpans: [ModelMonitorSpan]? = nil, contextSources: [ModelMonitorContextSource], payloadByteCount: Int? = nil) {
         self.component = component
         self.callID = callID
         self.time = time
         self.kind = kind
         self.payload = payload
+        self.payloadByteCount = payloadByteCount ?? (payload.flatMap { try? JSONEncoder().encode($0).count } ?? 0)
         self.truncated = truncated
         self.conversationID = conversationID
         self.conversationStart = conversationStart
@@ -475,45 +477,43 @@ public struct ModelMonitorBuffer: Equatable, Sendable {
     }
 }
 
-/// Routes entries to separate bounded buffers. Isolated components (OpenCode context) cannot evict, count against, or relabel the shared
-/// Overview and component views. Unscoped gaps go to every buffer; scoped gaps go to their component's buffer.
 public struct ModelMonitorFeed: Equatable, Sendable {
-    private var shared = ModelMonitorBuffer()
-    private var isolated = ModelMonitorBuffer()
+    public static let historyLimit = 100 * 1024 * 1024
+    private var entries: [ModelMonitorEntry] = []
+    private let limit: Int
+    public private(set) var retainedPayloadBytes = 0
 
-    public init() {}
+    public init() { limit = Self.historyLimit }
+
+    init(limit: Int) { self.limit = limit }
 
     public mutating func append(_ entry: ModelMonitorEntry) {
-        switch entry.kind {
-        case let .gap(component, _):
-            if let component {
-                if ModelMonitorChannel.overviewExcludedComponents.contains(component) {
-                    isolated.append(entry)
-                } else {
-                    shared.append(entry)
-                }
-            } else {
-                shared.append(entry)
-                isolated.append(entry)
-            }
-        case let .event(event):
-            if ModelMonitorChannel.overviewExcludedComponents.contains(event.component) {
-                isolated.append(entry)
-            } else {
-                shared.append(entry)
-            }
+        entries.append(entry)
+        retainedPayloadBytes += Self.size(entry)
+        var removed = 0
+        while retainedPayloadBytes > limit && removed < entries.count {
+            retainedPayloadBytes -= Self.size(entries[removed])
+            removed += 1
         }
+        entries.removeFirst(removed)
     }
 
     public mutating func clear() {
-        shared.clear()
-        isolated.clear()
+        entries.removeAll()
+        retainedPayloadBytes = 0
+    }
+
+    public func contains(id: Int) -> Bool { entries.last?.id == id }
+
+    private static func size(_ entry: ModelMonitorEntry) -> Int {
+        if case let .event(event) = entry.kind { return event.payloadByteCount }
+        return 0
     }
 
     public func localSnapshot(component: String? = nil) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let entries = component.map { visibleEntries(component: $0) } ?? (shared.entries + isolated.entries).sorted { $0.id < $1.id }
+        let entries = component.map { visibleEntries(component: $0) } ?? entries
         var last: Int?
         var records: [ModelMonitorLocalRecord] = []
         for entry in entries {
@@ -531,19 +531,22 @@ public struct ModelMonitorFeed: Equatable, Sendable {
 
     /// `component` is the selected tab: `nil` for Overview, otherwise the component name.
     public func visibleEntries(component: String?) -> [ModelMonitorEntry] {
-        buffer(for: component).visibleEntries(component: component)
+        entries.filter { ModelMonitorBuffer.includes($0, component: component) }
     }
 
     /// Labels come from the selected view's buffer, so another buffer's calls cannot change them.
     public func callLabels(component: String?) -> [String: String] {
-        ModelMonitorCallID.shortLabels(for: buffer(for: component).entries.compactMap { entry in
-            if case let .event(event) = entry.kind { event.callID } else { nil }
+        ModelMonitorCallID.shortLabels(for: entries.compactMap { entry -> String? in
+            guard belongsToBuffer(entry, component: component) else { return nil }
+            if case let .event(event) = entry.kind { return event.callID }
+            return nil
         })
     }
 
-    private func buffer(for component: String?) -> ModelMonitorBuffer {
-        if let component, ModelMonitorChannel.overviewExcludedComponents.contains(component) { return isolated }
-        return shared
+    private func belongsToBuffer(_ entry: ModelMonitorEntry, component: String?) -> Bool {
+        guard case let .event(event) = entry.kind else { return false }
+        let isolated = component.map { ModelMonitorChannel.overviewExcludedComponents.contains($0) } ?? false
+        return ModelMonitorChannel.overviewExcludedComponents.contains(event.component) == isolated
     }
 }
 
@@ -1094,7 +1097,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
             return
         }
         if reassembly != nil { discardChunks(id: id) }
-        await process(frame, id: id)
+        await process(frame, id: id, payloadByteCount: ModelMonitorPayloadBytes.count(data))
     }
 
     private func receiveChunk(_ frame: WireFrame, id: String) async {
@@ -1114,7 +1117,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
             discardChunks(id: id, malformed: true)
             return
         }
-        await process(whole, id: id)
+        await process(whole, id: id, payloadByteCount: ModelMonitorPayloadBytes.count(buffer))
     }
 
     private func discardChunks(id: String, malformed: Bool = false) {
@@ -1123,7 +1126,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
         emit(.gap(reason: malformed ? "invalid_event_chunks" : nil))
     }
 
-    private func process(_ frame: WireFrame, id: String) async {
+    private func process(_ frame: WireFrame, id: String, payloadByteCount: Int?) async {
         switch frame.type {
         case "subscribed":
             setStatus(.live)
@@ -1134,7 +1137,7 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
                 emit(.gap(reason: "sequence_jump"))
             }
             lastSequence = sequence
-            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire) {
+            if let wire = frame.event, let event = ModelMonitorEvent(wire: wire, payloadByteCount: payloadByteCount) {
                 emit(.event(event))
             }
             setStatus(.live)
@@ -1214,6 +1217,92 @@ public actor ModelMonitorChannel: ClientWebSocketChannel {
     private func frame(_ type: String, _ id: String) throws -> Data {
         try JSONEncoder().encode(OutboundFrame(channel: Self.channel, type: type, subscriptionID: id,
                                                includeOpenCodeContext: type == "subscribe" ? true : nil))
+    }
+}
+
+struct ModelMonitorPayloadBytes {
+    private let bytes: [UInt8]
+    private var index = 0
+
+    static func count(_ data: Data) -> Int? {
+        var parser = Self(bytes: Array(data))
+        return parser.objectValue(path: ["event", "payload"])
+    }
+
+    private mutating func whitespace() {
+        while index < bytes.count && [9, 10, 13, 32].contains(bytes[index]) { index += 1 }
+    }
+
+    private mutating func string() -> String? {
+        let start = index
+        guard skipString() else { return nil }
+        return try? JSONDecoder().decode(String.self, from: Data(bytes[start..<index]))
+    }
+
+    private mutating func skipString() -> Bool {
+        guard index < bytes.count, bytes[index] == 34 else { return false }
+        index += 1
+        while index < bytes.count {
+            let byte = bytes[index]
+            index += 1
+            if byte == 92 { index += 1; continue }
+            if byte == 34 { return true }
+        }
+        return false
+    }
+
+    private mutating func skipValue() -> Bool {
+        whitespace()
+        guard index < bytes.count else { return false }
+        if bytes[index] == 34 { return skipString() }
+        if bytes[index] == 123 || bytes[index] == 91 {
+            var stack: [UInt8] = []
+            while index < bytes.count {
+                let byte = bytes[index]
+                if byte == 34 {
+                    guard skipString() else { return false }
+                    continue
+                }
+                index += 1
+                if byte == 123 { stack.append(125) }
+                else if byte == 91 { stack.append(93) }
+                else if byte == 125 || byte == 93 {
+                    guard stack.popLast() == byte else { return false }
+                    if stack.isEmpty { return true }
+                }
+            }
+            return false
+        }
+        let start = index
+        while index < bytes.count && ![9, 10, 13, 32, 44, 93, 125].contains(bytes[index]) { index += 1 }
+        return index > start
+    }
+
+    private mutating func objectValue(path: ArraySlice<String>) -> Int? {
+        whitespace()
+        guard index < bytes.count, bytes[index] == 123 else { return nil }
+        index += 1
+        while index < bytes.count {
+            whitespace()
+            guard let key = string() else { return nil }
+            whitespace()
+            guard index < bytes.count, bytes[index] == 58 else { return nil }
+            index += 1
+            whitespace()
+            if key == path.first {
+                if path.count == 1 {
+                    let start = index
+                    guard skipValue() else { return nil }
+                    return index - start
+                }
+                return objectValue(path: path.dropFirst())
+            }
+            guard skipValue() else { return nil }
+            whitespace()
+            guard index < bytes.count, bytes[index] == 44 else { return nil }
+            index += 1
+        }
+        return nil
     }
 }
 
@@ -1302,14 +1391,14 @@ fileprivate struct OutboundFrame: Encodable {
 }
 
 fileprivate extension ModelMonitorEvent {
-    init?(wire: WireEvent) {
+    init?(wire: WireEvent, payloadByteCount: Int?) {
         guard let kind = ModelMonitorEventKind(rawValue: wire.type) else { return nil }
         // Same validation path as every other construction: spans are checked against the payload text here.
         self.init(component: wire.component, callID: wire.callID, time: Self.parseTime(wire.time), kind: kind, payload: wire.payload,
                   truncated: wire.truncated ?? false, conversationID: wire.conversationID,
                   conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
                    requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) },
-                   contextSources: wire.contextSources?.values ?? [])
+                    contextSources: wire.contextSources?.values ?? [], payloadByteCount: payloadByteCount)
     }
 
     static func parseTime(_ text: String) -> Date? {
