@@ -33,6 +33,8 @@ public enum ModelMonitorTab: Hashable, Sendable {
 
     public init() {}
 
+    init(feed: ModelMonitorFeed) { self.feed = feed }
+
     public func localSnapshot(component: String?) -> Data? {
         try? feed.localSnapshot(component: component)
     }

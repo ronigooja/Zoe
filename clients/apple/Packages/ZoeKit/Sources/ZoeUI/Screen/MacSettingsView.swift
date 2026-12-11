@@ -151,7 +151,7 @@ public struct MacSettingsView: View {
                         set: { model.setModelMonitorEnabled($0) }
                     ))
                     Button(uiText("Model conversation monitor…"), action: openModelMonitor)
-                    Text(uiText("Shows live model requests and replies for this instance. Nothing is stored."))
+                    Text(uiText("Shows live model requests and replies for this instance. History is kept in memory while monitoring is enabled, not on disk."))
                         .font(.caption).foregroundStyle(.secondary)
                 } header: {
                     Text(uiText("Diagnostics"))
