@@ -88,7 +88,7 @@
 "Zoe reported a monitor error. The subscription continues." = "Zoe reported a monitor error. The subscription continues.";
 "Overview" = "Overview";
 "Show less" = "Show less";
-"Show full payload (%d characters)" = "Show full payload (%d characters)";
+"Show full payload" = "Show full payload";
 "Copy" = "Copy";
 "Expand all" = "Expand all";
 "Collapse all" = "Collapse all";

@@ -490,7 +490,7 @@ public struct ModelMonitorView: View {
     }
 }
 
-/// One event card. The payload is collapsed to a preview; the preview states how much is hidden, and expansion shows the full text.
+/// One event card. The payload is collapsed to a preview; expansion shows the full text.
 private struct ModelMonitorEventRow: View {
     enum Placement { case leading, trailing, fullWidth }
 
@@ -603,7 +603,7 @@ private struct ModelMonitorEventRow: View {
         } else if let full = event.formattedPayload, !event.attachments.isEmpty, let text = event.payloadText {
             let supplement = event.attachmentSupplement
             let preview = ModelMonitorPreview(text + (supplement.isEmpty ? "" : "\n\n" + supplement))
-            payloadActions(full, characterCount: preview.isCut ? preview.totalCount : nil)
+            payloadActions(full, expandable: preview.isCut)
             if expanded || !preview.isCut {
                 AttachmentPartsView(parts: event.readableAttachmentParts)
                 if !supplement.isEmpty { Text(supplement).font(.caption.monospaced()).textSelection(.enabled) }
@@ -614,17 +614,17 @@ private struct ModelMonitorEventRow: View {
             let embedded = event.rendersEmbeddedJSON
             let whole = event.readableText(embeddedJSON: embedded)
             let preview = ModelMonitorPreview(whole)
-            payloadActions(full, characterCount: preview.isCut ? preview.totalCount : nil)
+            payloadActions(full, expandable: preview.isCut)
             Text(expanded ? whole : preview.text)
                 .font(.caption.monospaced()).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func payloadActions(_ full: String, characterCount: Int?) -> some View {
+    private func payloadActions(_ full: String, expandable: Bool) -> some View {
         HStack(spacing: 12) {
-            if let characterCount {
-                Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", characterCount)) {
+            if expandable {
+                Button(expanded ? uiText("Show less") : uiText("Show full payload")) {
                     updateMonitorDisclosure(noteDisclosure) { expanded.toggle() }
                 }
             }
@@ -824,7 +824,7 @@ private struct InlineRequestMessage: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption.weight(.semibold))
             if preview.isCut {
-                Button(expanded ? uiText("Show less") : uiFormat("Show full payload (%d characters)", text.count)) {
+                Button(expanded ? uiText("Show less") : uiText("Show full payload")) {
                     updateMonitorDisclosure(noteDisclosure) { expanded.toggle() }
                 }
                 .buttonStyle(.link)
