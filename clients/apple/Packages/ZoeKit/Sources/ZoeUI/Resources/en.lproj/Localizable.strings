@@ -81,8 +81,8 @@
 "Clear All…" = "Clear All…";
 "No history yet." = "No history yet.";
 "Delete" = "Delete";
-"Model conversation monitor…" = "Model conversation monitor…";
-"Shows live model requests and replies for this instance. Nothing is stored." = "Shows live model requests and replies for this instance. Nothing is stored.";
+"Model monitoring" = "Model monitoring";
+"Open…" = "Open…";
 "Diagnostics" = "Diagnostics";
 "Retry" = "Retry";
 "Zoe reported a monitor error. The subscription continues." = "Zoe reported a monitor error. The subscription continues.";

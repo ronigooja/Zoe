@@ -146,16 +146,16 @@ public struct MacSettingsView: View {
                     }
                 }
                 Section {
-                    HStack {
-                        Toggle(uiText("Enable model monitoring"), isOn: Binding(
-                            get: { model.modelMonitorEnabled },
-                            set: { model.setModelMonitorEnabled($0) }
-                        ))
-                        Spacer()
-                        Button(uiText("Model conversation monitor…"), action: openModelMonitor)
+                    LabeledContent(uiText("Model monitoring")) {
+                        HStack {
+                            Button(uiText("Open…"), action: openModelMonitor)
+                            Toggle(uiText("Model monitoring"), isOn: Binding(
+                                get: { model.modelMonitorEnabled },
+                                set: { model.setModelMonitorEnabled($0) }
+                            ))
+                            .labelsHidden()
+                        }
                     }
-                    Text(uiText("Shows live model requests and replies for this instance. History is kept in memory while monitoring is enabled, not on disk."))
-                        .font(.caption).foregroundStyle(.secondary)
                 } header: {
                     Text(uiText("Diagnostics"))
                 }
