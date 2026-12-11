@@ -193,7 +193,9 @@ public struct UISurfaceHistoryView: View {
                 TextField(uiText("Search history"), text: $model.query)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: .infinity)
-                SwiftUI.Button(uiText("Clear All…")) { confirmingClear = true }
+                SwiftUI.Button { confirmingClear = true } label: { Image(systemName: "trash") }
+                    .help(uiText("Clear All…"))
+                    .accessibilityLabel(uiText("Clear All…"))
                     .disabled(model.entries.isEmpty && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(8)
