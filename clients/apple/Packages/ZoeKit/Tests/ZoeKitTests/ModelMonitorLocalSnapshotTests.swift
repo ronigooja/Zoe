@@ -3,6 +3,22 @@ import XCTest
 @testable import ZoeKit
 
 final class ModelMonitorLocalSnapshotTests: XCTestCase {
+    func testUsageDisplayCopyAndSnapshotParity() throws {
+        let json = Data(#"{"text":"ok","usage":{"input_tokens":12,"details":{"cached_tokens":3},"unknown":null}}"#.utf8)
+        let payload = try JSONDecoder().decode(JSONValue.self, from: json)
+        let event = ModelMonitorEvent(component: "opencode_context", callID: "fixture", time: nil, kind: .response, payload: payload, truncated: false)
+        XCTAssertTrue(try XCTUnwrap(event.usageText).contains("input_tokens: 12"))
+        XCTAssertTrue(try XCTUnwrap(event.usageText).contains("cached_tokens: 3"))
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: Data(try XCTUnwrap(event.formattedPayload).utf8)), payload)
+        var feed = ModelMonitorFeed()
+        feed.append(ModelMonitorEntry(id: 1, kind: .event(event)))
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: feed.localSnapshot()) as? [String: Any])
+        let entry = try XCTUnwrap((snapshot["entries"] as? [[String: Any]])?.first)
+        let encoded = try JSONSerialization.data(withJSONObject: try XCTUnwrap(entry["payload"]))
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: encoded), payload)
+        let absent = ModelMonitorEvent(component: "register", callID: "fixture", time: nil, kind: .response, payload: .object([:]), truncated: false)
+        XCTAssertNil(absent.usageText)
+    }
     func testLocalSnapshotRetainsAttachmentPayload() throws {
         var feed = ModelMonitorFeed()
         let payload: JSONValue = .object(["text": .string("[Image attachment]"), "attachments": .array([.object([

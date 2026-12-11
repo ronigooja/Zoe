@@ -156,16 +156,18 @@ func (c *Client) Complete(ctx context.Context, instructions, input string) (resu
 	}
 	parseError := "invalid_response"
 	incomplete := false
+	var usage json.RawMessage
 	defer func() {
 		if resultErr != nil {
 			obs.endError(parseError, status)
 		} else {
-			obs.endResponse(status, result, incomplete)
+			obs.endResponse(status, result, incomplete, usage)
 		}
 	}()
 	c.style = style
 	if style == "chat" {
 		var response struct {
+			Usage   json.RawMessage `json:"usage"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Message      struct {
@@ -177,6 +179,7 @@ func (c *Client) Complete(ctx context.Context, instructions, input string) (resu
 			return "", errors.New("invalid model response")
 		}
 		choice := response.Choices[0]
+		usage = response.Usage
 		incomplete = choice.FinishReason == "length"
 		if choice.FinishReason != "" && choice.FinishReason != "stop" && choice.FinishReason != "length" {
 			parseError = "incomplete_response"
@@ -185,8 +188,9 @@ func (c *Client) Complete(ctx context.Context, instructions, input string) (resu
 		return choice.Message.Content, nil
 	}
 	var response struct {
-		Status     string `json:"status"`
-		OutputText string `json:"output_text"`
+		Usage      json.RawMessage `json:"usage"`
+		Status     string          `json:"status"`
+		OutputText string          `json:"output_text"`
 		Output     []struct {
 			Type    string `json:"type"`
 			Content []struct {
@@ -198,6 +202,7 @@ func (c *Client) Complete(ctx context.Context, instructions, input string) (resu
 	if json.Unmarshal(body, &response) != nil {
 		return "", errors.New("invalid model response")
 	}
+	usage = response.Usage
 	if response.Status == "incomplete" {
 		parseError = "incomplete_response"
 		return "", errors.New("model response was incomplete")

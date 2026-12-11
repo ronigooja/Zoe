@@ -33,6 +33,7 @@ type openCodeObservation struct {
 	ContextSources    []modelmonitor.ContextSource  `json:"context_sources,omitempty"`
 	RequestSettings   *openCodeRequestSettings      `json:"request_settings,omitempty"`
 	Attachments       json.RawMessage               `json:"attachments,omitempty"`
+	Usage             json.RawMessage               `json:"usage,omitempty"`
 }
 
 type openCodeRequestSettings struct {
@@ -139,6 +140,9 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	body := map[string]any{"text": in.Text}
+	if in.Type == "response" && len(in.Usage) > 0 && in.Usage[0] == '{' {
+		body["usage"] = in.Usage
+	}
 	if in.Type == "request" && len(in.Attachments) != 0 {
 		attachments, complete := cleanOpenCodeAttachments(in.Attachments, in.Text, in.Text != originalText, in.RequestSpans, secrets)
 		in.Incomplete = in.Incomplete || !complete

@@ -100,3 +100,47 @@ func TestObservationComponents(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseUsage(t *testing.T) {
+	for _, style := range []string{"chat", "responses"} {
+		for _, present := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", style, present), func(t *testing.T) {
+				sub := modelmonitor.Subscribe()
+				defer sub.Close()
+				usage := `{"input_tokens":12,"nested":{"cached_tokens":3},"other":null}`
+				body := `{"output_text":"ok"}`
+				if style == "chat" {
+					body = `{"choices":[{"message":{"content":"ok"}}]}`
+				}
+				if present {
+					body = strings.TrimSuffix(body, "}") + `,"usage":` + usage + `}`
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+				defer server.Close()
+				values := map[string]string{"ZOE_REGISTER_BASE_URL": server.URL, "ZOE_REGISTER_MODEL": "fixture", "ZOE_REGISTER_API_KEY_FILE": "fixture"}
+				c, err := FromEnv("ZOE_REGISTER", func(k string) string { return values[k] }, func(string) ([]byte, error) { return []byte("key"), nil }, 1000, 1, 5000)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.SetStyle(style); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Complete(context.Background(), "i", "v"); err != nil {
+					t.Fatal(err)
+				}
+				<-sub.Events
+				event := (<-sub.Events).Event
+				var payload map[string]json.RawMessage
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if present && string(payload["usage"]) != usage {
+					t.Fatalf("usage: %s", payload["usage"])
+				}
+				if !present && payload["usage"] != nil {
+					t.Fatal("unexpected usage")
+				}
+			})
+		}
+	}
+}

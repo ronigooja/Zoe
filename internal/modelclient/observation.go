@@ -149,10 +149,14 @@ func (o *attemptObservation) endError(kind string, status int) {
 	o.publish("error", map[string]any{"kind": kind, "status": status}, false, kind == "incomplete_response" || kind == "invalid_response" || kind == "response_read" || kind == "response_limit")
 }
 
-func (o *attemptObservation) endResponse(status int, content string, incomplete bool) {
+func (o *attemptObservation) endResponse(status int, content string, incomplete bool, usage json.RawMessage) {
 	if o == nil || modelmonitor.Generation() != o.generation {
 		return
 	}
 	content, truncated := observationText(content, o.key)
-	o.publish("response", map[string]any{"status": status, "content_available": true, "content": content}, truncated, incomplete)
+	payload := map[string]any{"status": status, "content_available": true, "content": content}
+	if len(usage) > 0 && usage[0] == '{' {
+		payload["usage"] = usage
+	}
+	o.publish("response", payload, truncated, incomplete)
 }

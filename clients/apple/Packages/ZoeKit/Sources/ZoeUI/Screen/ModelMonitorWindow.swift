@@ -555,6 +555,10 @@ private struct ModelMonitorEventRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             notices
             payload
+            if let usage = event.usageText {
+                Text("usage:\n" + usage).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(8)
         .frame(maxWidth: placement == .fullWidth ? .infinity : nil, alignment: .leading)

@@ -198,6 +198,11 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     /// The `text` field of an OpenCode-style payload, if present.
     public var payloadText: String? { Self.text(of: payload) }
 
+    public var usageText: String? {
+        guard kind == .response, case let .object(object)? = payload, let usage = object["usage"] else { return nil }
+        return ModelMonitorPayloadText.render(usage)
+    }
+
     static func text(of payload: JSONValue?) -> String? {
         guard case let .object(object)? = payload, case let .string(text)? = object["text"] else { return nil }
         return text
@@ -364,6 +369,9 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     private var requestContext: Bool { component == "opencode_context" && kind == .request }
 
     private var displayPayload: JSONValue? {
+        if kind == .response, case var .object(object)? = payload, object.removeValue(forKey: "usage") != nil {
+            return .object(object)
+        }
         guard requestContext, case let .object(object)? = payload else { return payload }
         let hasStructure = Self.requestStructureKeys.contains { object[$0] != nil }
         let rest = object.filter { key, value in

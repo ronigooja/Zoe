@@ -450,7 +450,7 @@ function finalCapture(body) {
 
 export function responseText() {
   const entries = new Map()
-  let final, terminal = false, supported = false, failed = false
+  let final, usage, terminal = false, supported = false, failed = false
   function add(id, field, value, kind) {
     if (typeof value !== "string" || value === "") return
     const part = entries.get(id) ?? { kind, text: "", name: "", args: "" }
@@ -462,6 +462,8 @@ export function responseText() {
       if (payload === "[DONE]") { terminal = true; return }
       let body
       try { body = JSON.parse(payload) } catch { failed = true; return }
+      const reported = body?.type === "response.completed" ? body.response?.usage : body?.usage
+      if (object(reported)) usage = reported
       const direct = finalCapture(body)
       if (direct !== undefined) {
         terminal = supported = true
@@ -525,7 +527,7 @@ export function responseText() {
     done() { return terminal },
     result() {
       const text = final ?? [...entries.values()].map(p => p.kind === "tool" ? `Tool call:\n${toolText(p.name, p.args)}` : `assistant:\n${p.text}`).join("\n\n")
-      return { text, incomplete: failed || !supported || !terminal }
+      return { text, incomplete: failed || !supported || !terminal, ...(usage === undefined ? {} : { usage }) }
     },
   }
 }
@@ -770,11 +772,12 @@ export default {
       })
       uploads.set(session, pending)
     }
-    function publish(call, type, value, incomplete = false, blocks, settings, parts) {
+    function publish(call, type, value, incomplete = false, blocks, settings, parts, usage) {
       if (!call || stop.signal.aborted) return
       const text = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
       const metadata = call.lease.conversationMetadata
       const body = { ...call.lease.fields, call_id: call.id, type, text, truncated: false }
+      if (type === "response" && usage !== undefined) body.usage = usage
       if (type === "request" && blocks) {
         const attachments = call.lease.attachments ? requestAttachments(blocks, text, secrets) : undefined
         if (attachments) body.attachments = attachments
@@ -898,13 +901,13 @@ export default {
           if (!call) { void response?.body?.cancel().catch(() => {}); return }
           if (!response) { publish(call, "response", "[Model response unavailable]", true); return }
           const result = await readResponse(response, AbortSignal.any([stop.signal, event.request.signal]))
-          publish(call, "response", result.text, result.incomplete)
+          publish(call, "response", result.text, result.incomplete, undefined, undefined, undefined, result.usage)
         }).catch(() => {})
       } catch {}
     })
     function finishSocket(call, incomplete) {
       const result = call.output.result()
-      void call.ready.then(active => publish(active, "response", result.text, incomplete || result.incomplete)).catch(() => {})
+      void call.ready.then(active => publish(active, "response", result.text, incomplete || result.incomplete, undefined, undefined, undefined, result.usage)).catch(() => {})
     }
     await ctx.session.hook("experimental.ws.send", event => {
       try {

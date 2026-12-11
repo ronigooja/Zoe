@@ -145,6 +145,7 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 	}
 	longText := strings.Repeat("界", 20000)
 	in.CallID, in.Type, in.Text = strings.Repeat("a", 32), "response", "Bearer supersecret "+longText
+	in.Usage = json.RawMessage(`{"input_tokens":12,"details":{"cached_tokens":3}}`)
 	post := func() *httptest.ResponseRecorder {
 		b, _ := json.Marshal(in)
 		return request("POST", "session", "runner", b)
@@ -157,8 +158,9 @@ func TestOpenCodeObservationBindingAndOutput(t *testing.T) {
 		if item.Event.Component != "opencode_context" || item.Event.Truncated || bytes.Contains(item.Event.Payload, []byte("supersecret")) {
 			t.Fatal("invalid output")
 		}
-		var payload map[string]string
-		if json.Unmarshal(item.Event.Payload, &payload) != nil || len(payload) != 1 || payload["text"] != "[redacted] "+longText {
+		var payload map[string]json.RawMessage
+		var text string
+		if json.Unmarshal(item.Event.Payload, &payload) != nil || json.Unmarshal(payload["text"], &text) != nil || len(payload) != 2 || text != "[redacted] "+longText || string(payload["usage"]) != string(in.Usage) {
 			t.Fatal("invalid payload")
 		}
 	default:

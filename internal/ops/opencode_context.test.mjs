@@ -6,6 +6,21 @@ import { join } from "node:path"
 import { test } from "node:test"
 import plugin, { clean, readResponse, registerClarification, requestAttachments, requestCapture, requestSettings, requestSpans, requestText, responseText } from "./opencode_context.mjs"
 
+test("provider reply usage is retained only when returned", async () => {
+  const usage = { prompt_tokens: 12, completion_tokens_details: { reasoning_tokens: 2 }, unknown: null }
+  for (const body of [
+    JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }], usage }),
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`,
+    `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [], usage } })}\n\n`,
+  ]) {
+    const response = new Response(body, { headers: { "content-type": body.startsWith("data:") ? "text/event-stream" : "application/json" } })
+    assert.deepEqual((await readResponse(response, new AbortController().signal)).usage, usage)
+  }
+  const output = responseText()
+  output.frame(JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] }))
+  assert.equal("usage" in output.result(), false)
+})
+
 async function clarificationFixture(options = {}) {
   const definitions = [], namespaces = [], requests = [], assignments = []
   const stop = new AbortController(), interrupted = new AbortController()
@@ -475,7 +490,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     }
     cleanup = await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, agent: { get: async ({ agentID }) => ({ data: agentID === "default" ? {} : { system: "始" } }) } })
     const body = '{"messages":[{"role":"user","content":"question"}],"model":"wire-model","tools":[{"name":"code_mode"}],"reasoning_effort":"low"}'
-    const output = '{"choices":[{"message":{"role":"assistant","content":"answer"}}]}'
+    const output = '{"choices":[{"message":{"role":"assistant","content":"answer"}}],"usage":{"prompt_tokens":7,"details":{"cached_tokens":2}}}'
     const request = new Request("https://example.invalid/v1/chat/completions", { method: "POST", body })
     const response = new Response(output)
     const event = { request, sessionID: "session", kind: "primary", model: { providerID: "test", id: "model" } }
@@ -484,6 +499,8 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     const [input, reply] = await Promise.race([result, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("observation timed out")), 2000) })])
     assert.deepEqual([input.type, reply.type, input.text, reply.text], ["request", "response", "user:\nquestion", "assistant:\nanswer"])
     assert.equal(input.call_id, reply.call_id)
+    assert.deepEqual(reply.usage, { prompt_tokens: 7, details: { cached_tokens: 2 } })
+    assert.equal(input.usage, undefined)
     assert.match(input.conversation_id, /^[a-f0-9]{64}$/)
     assert.equal(input.conversation_id, reply.conversation_id)
     assert.equal(input.conversation_start, undefined)
@@ -501,7 +518,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     const continuation = new Promise(resolve => { deliver = resolve })
     const frame = JSON.stringify({ type: "response.create", previous_response_id: "res_fixture", input: "follow-up", model: "ws-model", reasoning: { effort: "high" }, tools: [] })
     hooks.get("experimental.ws.send")({ ...event, frame })
-    hooks.get("experimental.ws.receive")({ ...event, frame: JSON.stringify({ type: "response.completed", response: { output: [] } }) })
+    hooks.get("experimental.ws.receive")({ ...event, frame: JSON.stringify({ type: "response.completed", response: { output: [], usage: { output_tokens: 4 } } }) })
     const [, , delta, deltaReply] = await Promise.race([continuation, new Promise((_, reject) => {
       clearTimeout(timer)
       timer = setTimeout(() => reject(new Error("continuation timed out")), 2000)
@@ -509,6 +526,7 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     assert.equal(delta.conversation_id, input.conversation_id)
     assert.equal(delta.first_primary_send, undefined)
     assert.equal(delta.call_id, deltaReply.call_id)
+    assert.deepEqual(deltaReply.usage, { output_tokens: 4 })
     assert.notEqual(delta.call_id, input.call_id)
     assert.equal(delta.incomplete, true)
     assert.equal(delta.truncated, false)
