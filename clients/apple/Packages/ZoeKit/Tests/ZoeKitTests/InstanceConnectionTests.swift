@@ -50,7 +50,43 @@ private final class MemoryInstanceKeyStore: InstanceKeyStoring, @unchecked Senda
     }
 }
 
+private final class BlockingInstanceKeyStore: InstanceKeyStoring, @unchecked Sendable {
+    let entered: XCTestExpectation
+    let release = DispatchSemaphore(value: 0)
+    let key: InstanceKey
+    init(entered: XCTestExpectation, key: InstanceKey) { self.entered = entered; self.key = key }
+    func load() throws -> InstanceKey? {
+        XCTAssertFalse(Thread.isMainThread)
+        entered.fulfill()
+        release.wait()
+        return key
+    }
+    func replace(_ key: InstanceKey) throws { XCTAssertFalse(Thread.isMainThread) }
+    func reset() throws { XCTAssertFalse(Thread.isMainThread) }
+    func bearerToken() throws -> String { try key.bearerToken() }
+}
+
 final class InstanceConnectionTests: XCTestCase {
+    @MainActor
+    func testSavedKeyLoadDoesNotBlockMainActorOrOverwriteClear() async throws {
+        let entered = expectation(description: "background load entered")
+        let store = BlockingInstanceKeyStore(entered: entered, key: try InstanceKey(key()))
+        let model = ZoeAppModel(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        model.serverAddress = "https://zoe.example"
+        model.keyStoreOverrideForTesting = { _ in store }
+        let loading = Task { await model.refreshSavedKeyText() }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertTrue(model.isLoadingSavedKey)
+        let clearing = Task { await model.clearCredential() }
+        while !model.isBusy { await Task.yield() }
+        store.release.signal()
+        await loading.value
+        await clearing.value
+        await model.refreshSavedKeyText()
+        XCTAssertEqual(model.savedKeyText, SavedKeyMask.text(for: nil))
+        XCTAssertFalse(model.isLoadingSavedKey)
+    }
+
     private func key(_ byte: UInt8 = 1) -> String {
         Data(repeating: byte, count: 32).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")

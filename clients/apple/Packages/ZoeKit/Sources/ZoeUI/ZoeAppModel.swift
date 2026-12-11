@@ -8,6 +8,13 @@ import A2UISwiftCore
 import AppKit
 #endif
 
+private actor CredentialOperations {
+    func makeStore(url: URL) throws -> any InstanceKeyStoring { try InstanceKeyStore(serverURL: url) }
+    func load(_ store: any InstanceKeyStoring) throws -> InstanceKey? { try store.load() }
+    func replace(_ key: InstanceKey, in store: any InstanceKeyStoring) throws { try store.replace(key) }
+    func reset(_ store: any InstanceKeyStoring) throws { try store.reset() }
+}
+
 @MainActor
 public final class ZoeAppModel: ObservableObject {
     /// Returns true only once the native host has displayed the replacement surface.
@@ -46,6 +53,10 @@ public final class ZoeAppModel: ObservableObject {
     @Published public private(set) var isConnecting = false
     @Published public private(set) var notice: String?
     @Published private(set) var savedKeyText = SavedKeyMask.text(for: nil)
+    @Published private(set) var isLoadingSavedKey = true
+    private let credentialOperations = CredentialOperations()
+    private var credentialRevision: UInt64 = 0
+    private var savedKeyRevision: UInt64 = 0
     @Published public private(set) var isBusy = false
     @Published public private(set) var authentication: InstanceConnectionState = .checking
     @Published public private(set) var eventRecoveryRequired = false
@@ -57,6 +68,7 @@ public final class ZoeAppModel: ObservableObject {
     private var connectionCleanupWarning: String?
     @Published public private(set) var connectionEpoch: UInt64 = 0
     @Published public private(set) var voiceConfig: VoiceConfig?
+    @Published private(set) var isLoadingGeneralVoiceConfig = false
     @Published public private(set) var preferredVoice: String?
     @Published public private(set) var voicePoolStatus: VoicePoolStatus?
     @Published public private(set) var voiceStatus: VoiceIntegrationStatus = .idle
@@ -303,7 +315,7 @@ public final class ZoeAppModel: ObservableObject {
                 syncLoop = loop
                 await loop.start()
             }
-            let configuredAPI = try configure()
+            let configuredAPI = try await configure()
             let generation = connectionGeneration.value
             try await validateConnection()
             guard generation == connectionGeneration.value else { return }
@@ -332,6 +344,8 @@ public final class ZoeAppModel: ObservableObject {
             if continuousVoiceEnabled, voiceSession == nil {
                 Task { @MainActor [weak self] in await self?.startVoiceIfEnabled(trigger: "app_start") }
             }
+        } catch is CancellationError {
+            return
         } catch {
             if Self.isAccessDenied(error) || (error as? ZoeError).map({ if case .missingCredential = $0 { true } else { false } }) == true {
                 lockInstance()
@@ -499,7 +513,10 @@ public final class ZoeAppModel: ObservableObject {
         guard !isBusy, !isConnecting else { return false }
         isBusy = true
         defer { isBusy = false }
-        defer { refreshSavedKeyText() }
+        credentialRevision &+= 1
+        savedKeyRevision &+= 1
+        isLoadingSavedKey = true
+        defer { Task { await refreshSavedKeyText() } }
         do {
             let candidate = try InstallationConnection(serverAddress: address, key: key)
             if !serverAddress.isEmpty, candidate.serverURL != validServerURL(serverAddress) {
@@ -508,12 +525,12 @@ public final class ZoeAppModel: ObservableObject {
             }
             let candidateAPI = try connectionAPI(url: candidate.serverURL, key: candidate.key)
             _ = try await candidateAPI.snapshot()
-            let store = try keyStore(url: candidate.serverURL)
-            let previousKey = try store.load()
+            let store = try await keyStore(url: candidate.serverURL)
+            let previousKey = try await credentialOperations.load(store)
             // Local credential replacement is atomic. A failed write leaves the old connection intact.
-            try store.replace(candidate.key)
+            try await credentialOperations.replace(candidate.key, in: store)
             do {
-                guard try store.load() == candidate.key else {
+                guard try await credentialOperations.load(store) == candidate.key else {
                     throw ZoeError.persistence("The instance key could not be saved in local storage.")
                 }
                 await endVoiceSession(reason: .connectionCleared)
@@ -524,8 +541,8 @@ public final class ZoeAppModel: ObservableObject {
                 #endif
             } catch {
                 do {
-                    if let previousKey { try store.replace(previousKey) }
-                    else { try store.reset() }
+                    if let previousKey { try await credentialOperations.replace(previousKey, in: store) }
+                    else { try await credentialOperations.reset(store) }
                 } catch {
                     throw ZoeError.persistence("The previous instance key could not be restored in local storage. Reconnect with your server key.")
                 }
@@ -549,8 +566,11 @@ public final class ZoeAppModel: ObservableObject {
         guard !isBusy, !isConnecting else { return }
         isBusy = true
         defer { isBusy = false }
+        credentialRevision &+= 1
+        savedKeyRevision &+= 1
+        isLoadingSavedKey = true
         await endVoiceSession(reason: .connectionCleared)
-        defer { refreshSavedKeyText() }
+        defer { Task { await refreshSavedKeyText() } }
         do {
             try await removeLocalConnection()
             notice = connectionCleanupWarning ?? "Saved key and local connection data cleared."
@@ -558,12 +578,19 @@ public final class ZoeAppModel: ObservableObject {
     }
 
     /// Publishes only the masked text. The decrypted key stays inside this function and is never stored or logged.
-    func refreshSavedKeyText() {
+    func refreshSavedKeyText() async {
+        guard !isBusy else { return }
+        savedKeyRevision &+= 1
+        let revision = savedKeyRevision
+        let address = serverAddress
+        isLoadingSavedKey = true
         var key: String?
-        if let url = try? ServerAddress.normalize(serverAddress), let store = try? keyStore(url: url) {
-            key = try? store.load()?.bearerToken()
+        if let url = try? ServerAddress.normalize(address), let store = try? await keyStore(url: url) {
+            key = try? await credentialOperations.load(store)?.bearerToken()
         }
+        guard revision == savedKeyRevision, address == serverAddress else { return }
         savedKeyText = SavedKeyMask.text(for: key)
+        isLoadingSavedKey = false
     }
 
     private func removeLocalConnection(preservingCredential: Bool = false) async throws {
@@ -577,8 +604,8 @@ public final class ZoeAppModel: ObservableObject {
         #endif
         if !preservingCredential { try await oldJournal?.discard() }
         if let url = try? ServerAddress.normalize(serverAddress) {
-            let store = try keyStore(url: url)
-            if !preservingCredential { try store.reset() }
+            let store = try await keyStore(url: url)
+            if !preservingCredential { try await credentialOperations.reset(store) }
         }
         configuredServerURL = nil
         serverAddress = ""
@@ -751,11 +778,14 @@ public final class ZoeAppModel: ObservableObject {
     }
     #endif
     func refreshGeneralVoiceConfig() async {
-        guard !Task.isCancelled, let api = try? configure() else { return }
-        let generation = connectionGeneration.value
-        let mediaEpoch = voiceMediaEpoch
+        guard !Task.isCancelled, !isBusy else { return }
         generalVoiceConfigRevision &+= 1
         let revision = generalVoiceConfigRevision
+        isLoadingGeneralVoiceConfig = true
+        defer { if revision == generalVoiceConfigRevision { isLoadingGeneralVoiceConfig = false } }
+        guard let api = try? await configure() else { return }
+        let generation = connectionGeneration.value
+        let mediaEpoch = voiceMediaEpoch
         do {
             let nextConfig = try await fetchGeneralVoiceConfig(api: api)
             guard !Task.isCancelled, generation == connectionGeneration.value,
@@ -801,12 +831,13 @@ public final class ZoeAppModel: ObservableObject {
     private func startVoice(voice: String?, voiceMode: String?, languageCode: String?, trigger: String) async {
         guard voiceSession == nil, !voiceStartInProgress, voiceShutdownEpochs.isEmpty else { return }
         let api: APIClient
-        do { api = try configure() }
+        voiceStartInProgress = true
+        defer { voiceStartInProgress = false }
+        do { api = try await configure() }
         catch {
             voiceStatus = .unavailable(reason: uiText("Voice is unavailable right now."))
             return
         }
-        voiceStartInProgress = true
         voiceAttemptEndReason = nil
         resetVoiceActivity()
         censusEndRecorded = false
@@ -814,7 +845,6 @@ public final class ZoeAppModel: ObservableObject {
         censusNextReportElapsed = 60
         diagnosticConnectedAt = nil
         voiceStartedAt = Date()
-        defer { voiceStartInProgress = false }
         let mediaEpoch = voiceMediaFence.beginAttempt()
         earlyVoiceEndEpoch = nil
         voiceStartMediaLoss = nil
@@ -1406,11 +1436,11 @@ public final class ZoeAppModel: ObservableObject {
 
     private func validServerURL(_ address: String) -> URL? { try? ServerAddress.normalize(address) }
 
-    private func keyStore(url: URL) throws -> any InstanceKeyStoring {
+    private func keyStore(url: URL) async throws -> any InstanceKeyStoring {
         #if DEBUG
         if let override = keyStoreOverrideForTesting { return try override(url) }
         #endif
-        return try InstanceKeyStore(serverURL: url)
+        return try await credentialOperations.makeStore(url: url)
     }
 
     private func connectionAPI(url: URL, key: InstanceKey) throws -> APIClient {
@@ -1420,10 +1450,15 @@ public final class ZoeAppModel: ObservableObject {
         return try APIClient(serverURL: url, credentials: key, installationID: installationID)
     }
 
-    private func configure() throws -> APIClient {
-        let url = try ServerAddress.normalize(serverAddress)
-        let store = try keyStore(url: url)
-        guard let key = try store.load() else {
+    private func configure() async throws -> APIClient {
+        let address = serverAddress
+        let revision = credentialRevision
+        let generation = connectionGeneration.value
+        let url = try ServerAddress.normalize(address)
+        let store = try await keyStore(url: url)
+        let loaded = try await credentialOperations.load(store)
+        guard !Task.isCancelled, revision == credentialRevision, generation == connectionGeneration.value, address == serverAddress else { throw CancellationError() }
+        guard let key = loaded else {
             if api != nil { lockInstance(); authentication = .disconnected }
             throw ZoeError.missingCredential
         }

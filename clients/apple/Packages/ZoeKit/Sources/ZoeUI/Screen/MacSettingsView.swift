@@ -34,6 +34,8 @@ public struct MacSettingsView: View {
                         }
                         Text("Applies to new calls. Unavailable voices use the gateway default.")
                             .font(.caption).foregroundStyle(.secondary)
+                    } else if model.isLoadingGeneralVoiceConfig {
+                        ProgressView().controlSize(.small)
                     } else {
                         Text("Connect to load available voices.").foregroundStyle(.secondary)
                     }
@@ -99,7 +101,7 @@ public struct MacSettingsView: View {
             Form {
                 Section("Server") {
                     TextField("Server address", text: $address)
-                    SecureField("Instance key", text: $key, prompt: Text(verbatim: model.savedKeyText))
+                    SecureField("Instance key", text: $key, prompt: Text(verbatim: model.isLoadingSavedKey ? "Loading…" : model.savedKeyText))
                     HStack {
                         Button {
                             Task { _ = await model.connect(serverAddress: address, key: key) }
@@ -162,7 +164,8 @@ public struct MacSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .onAppear { address = model.serverAddress; refreshSilenceSeconds(); model.refreshSavedKeyText() }
+        .onAppear { address = model.serverAddress; refreshSilenceSeconds() }
+        .task { await model.refreshSavedKeyText() }
         .onChange(of: model.silenceTimeoutSeconds) { _, _ in refreshSilenceSeconds() }
     }
 
