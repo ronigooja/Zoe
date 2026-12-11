@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import ZoeKit
 @testable import ZoeUI
 
@@ -38,6 +39,49 @@ final class VoiceReadinessTests: XCTestCase {
             .replacingOccurrences(of: "=", with: "")))
         model.keyStoreOverrideForTesting = { _ in store }
         return model
+    }
+
+    func testConstructionRunsOffMainAndStaleResultIsDiscarded() async throws {
+        let model = try model()
+        let started = expectation(description: "construction started")
+        let release = DispatchSemaphore(value: 0)
+        model.connectionAPIOverrideForTesting = { url, key, installation in
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            release.wait()
+            return try APIClient(serverURL: url, credentials: key, installationID: installation)
+        }
+        let config = try fixture()
+        model.voiceConfigOverrideForTesting = { config }
+        let task = Task { await model.refreshGeneralVoiceConfig() }
+        await fulfillment(of: [started], timeout: 5)
+        model.serverAddress = "https://changed.example"
+        release.signal()
+        await task.value
+        XCTAssertNil(model.voiceConfig)
+        model.connectionAPIOverrideForTesting = { url, key, installation in
+            XCTAssertEqual(url.host, "changed.example")
+            return try APIClient(serverURL: url, credentials: key, installationID: installation)
+        }
+        await model.refreshGeneralVoiceConfig()
+        XCTAssertEqual(model.voiceConfig, config)
+    }
+
+    func testUnchangedRefreshDoesNotRepublishValues() async throws {
+        let model = try model()
+        let config = try fixture()
+        model.voiceConfigOverrideForTesting = { config }
+        await model.refreshSavedKeyText()
+        await model.refreshGeneralVoiceConfig()
+        var keyEmissions = 0
+        var configEmissions = 0
+        let keyObserver = model.$savedKeyText.dropFirst().sink { _ in keyEmissions += 1 }
+        let configObserver = model.$voiceConfig.dropFirst().sink { _ in configEmissions += 1 }
+        await model.refreshSavedKeyText()
+        await model.refreshGeneralVoiceConfig()
+        XCTAssertEqual(keyEmissions, 0)
+        XCTAssertEqual(configEmissions, 0)
+        withExtendedLifetime((keyObserver, configObserver)) {}
     }
 
     func testSuccessAndFailureDoNotChangeActiveOrConnectingMedia() async throws {

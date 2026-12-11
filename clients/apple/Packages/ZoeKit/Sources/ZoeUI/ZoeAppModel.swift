@@ -526,7 +526,7 @@ public final class ZoeAppModel: ObservableObject {
         defer { isBusy = false }
         credentialRevision &+= 1
         savedKeyRevision &+= 1
-        isLoadingSavedKey = true
+        if !isLoadingSavedKey { isLoadingSavedKey = true }
         defer { Task { await refreshSavedKeyText() } }
         do {
             let candidate = try InstallationConnection(serverAddress: address, key: key)
@@ -534,7 +534,7 @@ public final class ZoeAppModel: ObservableObject {
                 notice = "Clear the saved key before connecting to a different server."
                 return false
             }
-            let candidateAPI = try connectionAPI(url: candidate.serverURL, key: candidate.key)
+            let candidateAPI = try await connectionAPI(url: candidate.serverURL, key: candidate.key)
             _ = try await candidateAPI.snapshot()
             let store = try await keyStore(url: candidate.serverURL)
             let previousKey = try await credentialOperations.load(store)
@@ -579,7 +579,7 @@ public final class ZoeAppModel: ObservableObject {
         defer { isBusy = false }
         credentialRevision &+= 1
         savedKeyRevision &+= 1
-        isLoadingSavedKey = true
+        if !isLoadingSavedKey { isLoadingSavedKey = true }
         await endVoiceSession(reason: .connectionCleared)
         defer { Task { await refreshSavedKeyText() } }
         do {
@@ -594,14 +594,15 @@ public final class ZoeAppModel: ObservableObject {
         savedKeyRevision &+= 1
         let revision = savedKeyRevision
         let address = serverAddress
-        isLoadingSavedKey = true
+        if !isLoadingSavedKey { isLoadingSavedKey = true }
         var key: String?
         if let url = try? ServerAddress.normalize(address), let store = try? await keyStore(url: url) {
             key = try? await credentialOperations.load(store)?.bearerToken()
         }
         guard revision == savedKeyRevision, address == serverAddress else { return }
-        savedKeyText = SavedKeyMask.text(for: key)
-        isLoadingSavedKey = false
+        let text = SavedKeyMask.text(for: key)
+        if savedKeyText != text { savedKeyText = text }
+        if isLoadingSavedKey { isLoadingSavedKey = false }
     }
 
     private func removeLocalConnection(preservingCredential: Bool = false) async throws {
@@ -792,8 +793,8 @@ public final class ZoeAppModel: ObservableObject {
         guard !Task.isCancelled, !isBusy else { return }
         generalVoiceConfigRevision &+= 1
         let revision = generalVoiceConfigRevision
-        isLoadingGeneralVoiceConfig = true
-        defer { if revision == generalVoiceConfigRevision { isLoadingGeneralVoiceConfig = false } }
+        if !isLoadingGeneralVoiceConfig { isLoadingGeneralVoiceConfig = true }
+        defer { if revision == generalVoiceConfigRevision && isLoadingGeneralVoiceConfig { isLoadingGeneralVoiceConfig = false } }
         guard let api = try? await configure() else { return }
         let generation = connectionGeneration.value
         let mediaEpoch = voiceMediaEpoch
@@ -802,7 +803,7 @@ public final class ZoeAppModel: ObservableObject {
             guard !Task.isCancelled, generation == connectionGeneration.value,
                   api === self.api, mediaEpoch == voiceMediaEpoch,
                   revision == generalVoiceConfigRevision else { return }
-            voiceConfig = nextConfig
+            if voiceConfig != nextConfig { voiceConfig = nextConfig }
         } catch {
             // Settings readiness is advisory, not a media lifecycle observation.
             // Retain the last cache and actual call state on failure/cancellation.
@@ -821,7 +822,7 @@ public final class ZoeAppModel: ObservableObject {
     public func setPreferredVoice(_ voice: String?) {
         guard voice == nil || voiceConfig?.voices.contains(where: { $0.id == voice }) == true,
               let key = voicePreferenceKey else { return }
-        preferredVoice = voice
+        if preferredVoice != voice { preferredVoice = voice }
         if let voice { defaults.set(voice, forKey: key) }
         else { defaults.removeObject(forKey: key) }
     }
@@ -832,7 +833,8 @@ public final class ZoeAppModel: ObservableObject {
     }
 
     private func loadVoicePreference() {
-        preferredVoice = voicePreferenceKey.flatMap { defaults.string(forKey: $0) }
+        let voice = voicePreferenceKey.flatMap { defaults.string(forKey: $0) }
+        if preferredVoice != voice { preferredVoice = voice }
     }
 
     public func startVoice(voice: String? = nil, voiceMode: String? = nil, languageCode: String? = nil) async {
@@ -1454,11 +1456,17 @@ public final class ZoeAppModel: ObservableObject {
         return try await credentialOperations.makeStore(url: url)
     }
 
-    private func connectionAPI(url: URL, key: InstanceKey) throws -> APIClient {
+    private func connectionAPI(url: URL, key: InstanceKey) async throws -> APIClient {
+        let installationID = installationID
         #if DEBUG
-        if let override = connectionAPIOverrideForTesting { return try override(url, key, installationID) }
+        let override = connectionAPIOverrideForTesting
         #endif
-        return try APIClient(serverURL: url, credentials: key, installationID: installationID)
+        return try await Task.detached {
+            #if DEBUG
+            if let override { return try override(url, key, installationID) }
+            #endif
+            return try APIClient(serverURL: url, credentials: key, installationID: installationID)
+        }.value
     }
 
     private func configure() async throws -> APIClient {
@@ -1475,6 +1483,9 @@ public final class ZoeAppModel: ObservableObject {
         }
         let digest = SHA256.hash(data: Data(try key.bearerToken().utf8))
         if let api, api.serverURL == url, configuredKeyDigest == digest { return api }
+        let newAPI = try await connectionAPI(url: url, key: key)
+        guard !Task.isCancelled, revision == credentialRevision, generation == connectionGeneration.value, address == serverAddress else { throw CancellationError() }
+        if let api, api.serverURL == url, configuredKeyDigest == digest { return api }
         if configuredServerURL != url || api != nil {
             #if os(macOS)
             if let configuredServerURL, configuredServerURL != url || configuredKeyDigest != nil {
@@ -1490,11 +1501,10 @@ public final class ZoeAppModel: ObservableObject {
             voiceConfig = nil
             voicePoolStatus = nil
         }
-        let api = try connectionAPI(url: url, key: key)
         configuredKeyDigest = digest
-        self.api = api
+        self.api = newAPI
         // Journals are opened only after an authenticated snapshot establishes instance identity.
-        return api
+        return newAPI
     }
 
     @discardableResult
