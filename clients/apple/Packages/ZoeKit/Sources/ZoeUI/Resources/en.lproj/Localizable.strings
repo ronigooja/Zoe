@@ -152,3 +152,12 @@
 "Memory write" = "Memory write";
 "Memory ingestion" = "Memory ingestion";
 "OpenCode" = "OpenCode";
+
+"source unavailable" = "source unavailable";
+"unsupported structure" = "unsupported structure";
+"opaque reasoning" = "opaque reasoning";
+"previous context reference" = "previous context reference";
+"attachment unavailable" = "attachment unavailable";
+"attachment omitted" = "attachment omitted";
+"unfinished content" = "unfinished content";
+"attachment rejected" = "attachment rejected";

@@ -720,3 +720,15 @@ test("HTTP hooks leave the bodies readable and publish one paired call", async (
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("request incomplete reasons are fixed and ordered", () => {
+  const fixtures = [
+    [{}, "unsupported_structure"],
+    [{ input: [{ type: "reasoning" }] }, "opaque_reasoning"],
+    [{ previous_response_id: "id", input: "x" }, "previous_context_reference"],
+    [{ input: [{ type: "image" }] }, "attachment_unavailable"],
+    [{ input: [{ role: "user", content: "x", status: "in_progress" }] }, "unfinished_content"],
+  ]
+  for (const [body, reason] of fixtures) assert.ok(requestCapture(body).incompleteReasons.includes(reason), reason)
+  assert.deepEqual(requestCapture({ input: [{ type: "reasoning" }, { type: "reasoning" }] }).incompleteReasons, ["opaque_reasoning"])
+})

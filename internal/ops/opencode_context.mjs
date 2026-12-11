@@ -124,16 +124,18 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
   const chat = Array.isArray(body?.messages)
   const gemini = !chat && Array.isArray(body?.contents)
   const items = chat ? body.messages : gemini ? body.contents : body?.input
-  if (typeof items !== "string" && !Array.isArray(items) && !system.present) return { text: undefined, incomplete: true }
+  if (typeof items !== "string" && !Array.isArray(items) && !system.present) return { text: undefined, incomplete: true, incompleteReasons: ["unsupported_structure"] }
   const blocks = []
   let incomplete = false
+  const incompleteReasons = []
+  const mark = reason => { incomplete = true; if (!incompleteReasons.includes(reason)) incompleteReasons.push(reason) }
   const add = (role, text, label = role, verified = true, systemParts) => blocks.push({ role, text, label, verified, systemParts })
   const unavailable = () => {
-    incomplete = true
+    mark("unsupported_structure")
     add(null, "[Model content unavailable]", null, false)
   }
   const reasoning = () => {
-    incomplete = true
+    mark("opaque_reasoning")
     add(null, "[Request carries reasoning state]", null, false)
   }
   function attachment(part, forcedKind) {
@@ -168,7 +170,7 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
     const metadata = { kind, ...(typeof mediaType === "string" ? { media_type: mediaType } : {}),
       ...(typeof (obj.filename ?? part.filename) === "string" ? { filename: obj.filename ?? part.filename } : {}),
       ...(data ? { data } : reference ? { reference } : {}) }
-    if (!data && !reference) incomplete = true
+    if (!data && !reference) mark("attachment_unavailable")
     blocks.push({ role: null, label: null, text, verified: false, attachment: metadata })
   }
   function addCall(call, args, status) {
@@ -176,7 +178,8 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
     const fullyObserved = typeof call?.name === "string" && typeof args === "string"
     const verified = fullyObserved && call.name !== "" && !unfinished(status)
     if (!text && !fullyObserved) return unavailable()
-    incomplete ||= !fullyObserved || unfinished(status)
+    if (!fullyObserved) mark("unsupported_structure")
+    if (unfinished(status)) mark("unfinished_content")
     add("tool_call", text, "Tool call", verified)
   }
   function addText(role, value, label = role, status, privileged = false) {
@@ -205,7 +208,7 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
         else { flush(); unavailable() }
       }
       flush()
-      if (unfinished(status)) incomplete = true
+      if (unfinished(status)) mark("unfinished_content")
       return
     }
     const structured = structuredText(value)
@@ -215,7 +218,8 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
     const tool = ["tool", "function", "tool_result"].includes(role)
     const fullyObserved = structured !== undefined || (Array.isArray(value) && value.every(part =>
       attachmentTypes.has(part?.type) || structuredText([part]) !== undefined))
-    incomplete ||= !fullyObserved || unfinished(status)
+    if (!fullyObserved) mark("unsupported_structure")
+    if (unfinished(status)) mark("unfinished_content")
     // Preserve the wire's text-part boundaries for exact attribution. A
     // flattened content array alone could hide a changed part boundary.
     const systemParts = privileged && verified && systemRole(role) ? (typeof value === "string" ? [value] :
@@ -224,7 +228,7 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
   }
   const referenced = referencesContext(body)
   if (referenced) {
-    incomplete = true
+    mark("previous_context_reference")
     add(null, "[This request references earlier context not sent in this call.]", null, false)
   }
   if (system.present) {
@@ -276,7 +280,7 @@ export function requestCapture(body, system = providerSystem(body ?? {}), toolRe
       unavailable()
     }
   }
-  return { text: flattenBlocks(blocks), blocks, incomplete }
+  return { text: flattenBlocks(blocks), blocks, incomplete, ...(incompleteReasons.length ? { incompleteReasons } : {}) }
 }
 
 const unfinished = status => ["incomplete", "in_progress", "failed", "cancelled"].includes(status)
@@ -741,7 +745,7 @@ export default {
       if (prior) return prior
       const pending = assignment(session, stop.signal).then(value => {
         if (!value) return undefined
-        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources, supports_attachments } = value
+        const { generation, boot, run_id, attempt_id, fence, conversation_metadata, supports_request_spans, supports_sparse_request_spans, supports_fresh_model_conversation, supports_request_settings, supports_context_sources, supports_attachments, supports_incomplete_reasons } = value
         return generation && boot && run_id && attempt_id && fence ? {
           fields: { generation, boot, run_id, attempt_id, fence },
           conversationMetadata: conversation_metadata === true,
@@ -751,6 +755,7 @@ export default {
           requestSettings: supports_request_settings === true,
           contextSources: supports_context_sources === true,
           attachments: supports_attachments === true,
+          incompleteReasons: supports_incomplete_reasons === true,
         } : undefined
       }).catch(() => undefined).finally(() => leases.delete(session))
       leases.set(session, pending)
@@ -772,7 +777,7 @@ export default {
       })
       uploads.set(session, pending)
     }
-    function publish(call, type, value, incomplete = false, blocks, settings, parts, usage) {
+    function publish(call, type, value, incomplete = false, blocks, settings, parts, usage, reasons = []) {
       if (!call || stop.signal.aborted) return
       const text = clean(value || (incomplete ? "[Model content unavailable]" : ""), secrets)
       const metadata = call.lease.conversationMetadata
@@ -781,11 +786,12 @@ export default {
       if (type === "request" && blocks) {
         const attachments = call.lease.attachments ? requestAttachments(blocks, text, secrets) : undefined
         if (attachments) body.attachments = attachments
-        if (blocks.some(block => block.attachment) && (attachments?.length ?? 0) !== blocks.filter(block => block.attachment).length) incomplete = true
+        if (blocks.some(block => block.attachment) && (attachments?.length ?? 0) !== blocks.filter(block => block.attachment).length) { incomplete = true; if (!reasons.includes("attachment_omitted")) reasons.push("attachment_omitted") }
       }
       if (metadata) {
         if (call.conversation) body.conversation_id = call.conversation
         if (incomplete) body.incomplete = true
+        if (type === "request" && call.lease.incompleteReasons && reasons.length) body.incomplete_reasons = reasons
       }
       if (type === "request" && call.firstPrimary && call.lease.freshConversation) body.first_primary_send = true
       if (settings) body.request_settings = settings
@@ -820,7 +826,7 @@ export default {
         !(body.contents != null && (body.messages != null || body.input != null || body.instructions != null)) &&
         !(Array.isArray(body.messages) && (body.input != null || body.instructions != null))
       publish(call, "request", captured?.text, captured?.incomplete ?? true, captured?.blocks,
-        call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined)
+        call.lease.requestSettings ? requestSettings(body, secrets) : undefined, comparable ? parts : undefined, undefined, captured?.incompleteReasons ?? ["source_unavailable"])
     }
     try {
       await ctx.session.hook("context", event => {

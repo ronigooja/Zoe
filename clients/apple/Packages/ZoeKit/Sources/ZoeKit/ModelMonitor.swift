@@ -165,6 +165,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
     public let conversationStart: Bool
     /// The source could not observe all content. Distinct from `truncated`, which means Zoe shortened the payload.
     public let incomplete: Bool
+    public let incompleteReasons: [String]
     /// Block ranges of `payloadText`, validated on creation. Nil when absent or malformed; the payload still shows.
     public let requestSpans: [ModelMonitorSpan]?
     private let contextSources: [ModelMonitorContextSource]
@@ -179,7 +180,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
 
     init(component: String, callID: String, time: Date?, kind: ModelMonitorEventKind, payload: JSONValue?, truncated: Bool,
          conversationID: String? = nil, conversationStart: Bool = false, incomplete: Bool = false,
-         requestSpans: [ModelMonitorSpan]? = nil, contextSources: [ModelMonitorContextSource], payloadByteCount: Int? = nil) {
+         requestSpans: [ModelMonitorSpan]? = nil, contextSources: [ModelMonitorContextSource], payloadByteCount: Int? = nil, incompleteReasons: [String] = []) {
         self.component = component
         self.callID = callID
         self.time = time
@@ -190,6 +191,7 @@ public struct ModelMonitorEvent: Equatable, Sendable {
         self.conversationID = conversationID
         self.conversationStart = conversationStart
         self.incomplete = incomplete
+        self.incompleteReasons = incompleteReasons
         self.requestSpans = component == "opencode_context" && kind == .request
             ? ModelMonitorSpan.validated(requestSpans, text: Self.text(of: payload), truncated: truncated) : nil
         self.contextSources = component == "opencode_context" && kind == .request && conversationStart ? contextSources : []
@@ -579,6 +581,7 @@ private struct ModelMonitorLocalRecord: Encodable {
     let payload: JSONValue?
     let truncated: Bool?
     let incomplete: Bool?
+    let incompleteReasons: [String]?
     let conversationID: String?
     let conversationStart: Bool?
     let reason: String?
@@ -586,6 +589,7 @@ private struct ModelMonitorLocalRecord: Encodable {
     enum CodingKeys: String, CodingKey {
         case id, type, component, time, payload, truncated, incomplete, reason
         case callID = "call_id"
+        case incompleteReasons = "incomplete_reasons"
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
     }
@@ -601,6 +605,7 @@ private struct ModelMonitorLocalRecord: Encodable {
             payload = nil
             truncated = nil
             incomplete = nil
+            incompleteReasons = nil
             conversationID = nil
             conversationStart = nil
             reason = gapReason
@@ -612,6 +617,7 @@ private struct ModelMonitorLocalRecord: Encodable {
             payload = event.payload
             truncated = event.truncated
             incomplete = event.incomplete
+            incompleteReasons = event.incompleteReasons.isEmpty ? nil : event.incompleteReasons
             conversationID = event.conversationID
             conversationStart = event.conversationStart
             reason = nil
@@ -1343,11 +1349,13 @@ fileprivate struct WireEvent: Decodable {
     let conversationID: String?
     let conversationStart: Bool?
     let incomplete: Bool?
+    let incompleteReasons: [String]?
     let requestSpans: LossySpans?
     let contextSources: LossyContextSources?
 
     enum CodingKeys: String, CodingKey {
         case component, time, type, payload, truncated, incomplete
+        case incompleteReasons = "incomplete_reasons"
         case callID = "call_id"
         case conversationID = "conversation_id"
         case conversationStart = "conversation_start"
@@ -1406,7 +1414,7 @@ fileprivate extension ModelMonitorEvent {
                   truncated: wire.truncated ?? false, conversationID: wire.conversationID,
                   conversationStart: kind == .request && wire.conversationStart == true, incomplete: wire.incomplete ?? false,
                    requestSpans: wire.requestSpans?.values?.map { ModelMonitorSpan(role: $0.role, start: $0.start, end: $0.end, complete: $0.complete) },
-                    contextSources: wire.contextSources?.values ?? [], payloadByteCount: payloadByteCount)
+                    contextSources: wire.contextSources?.values ?? [], payloadByteCount: payloadByteCount, incompleteReasons: wire.incompleteReasons ?? [])
     }
 
     static func parseTime(_ text: String) -> Date? {

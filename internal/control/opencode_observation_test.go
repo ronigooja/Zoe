@@ -368,3 +368,11 @@ func TestOpenCodeLegacyRequestMessageValidation(t *testing.T) {
 		t.Fatal("unknown role was accepted")
 	}
 }
+
+func TestCleanOpenCodeIncompleteReasons(t *testing.T) {
+	input := []string{"opaque_reasoning", "unknown", "opaque_reasoning", "unsupported_structure", "source_unavailable", "previous_context_reference", "attachment_unavailable", "attachment_omitted", "unfinished_content", "attachment_rejected", "unknown"}
+	got := cleanOpenCodeIncompleteReasons(input)
+	if len(got) != 8 || got[0] != "opaque_reasoning" || got[1] != "unsupported_structure" || got[7] != "attachment_rejected" {
+		t.Fatalf("unexpected reasons: %v", got)
+	}
+}

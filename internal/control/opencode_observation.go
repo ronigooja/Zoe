@@ -28,6 +28,7 @@ type openCodeObservation struct {
 	ConversationStart bool                          `json:"conversation_start,omitempty"`
 	FirstPrimarySend  bool                          `json:"first_primary_send,omitempty"`
 	Incomplete        bool                          `json:"incomplete,omitempty"`
+	IncompleteReasons []string                      `json:"incomplete_reasons,omitempty"`
 	RequestMessages   []modelmonitor.RequestMessage `json:"request_messages,omitempty"`
 	RequestSpans      []modelmonitor.RequestSpan    `json:"request_spans,omitempty"`
 	ContextSources    []modelmonitor.ContextSource  `json:"context_sources,omitempty"`
@@ -95,7 +96,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 		if modelObservationBoot == "" {
 			generation = 0
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true, "supports_context_sources": true, "supports_attachments": true})
+		writeJSON(w, http.StatusOK, map[string]any{"boot": modelObservationBoot, "generation": generation, "run_id": run, "attempt_id": attempt, "fence": fence, "conversation_metadata": true, "supports_request_spans": true, "supports_sparse_request_spans": true, "supports_fresh_model_conversation": true, "supports_request_settings": true, "supports_context_sources": true, "supports_attachments": true, "supports_incomplete_reasons": true})
 		return
 	}
 	if in.RunID != run || in.AttemptID != attempt || in.Fence != fence {
@@ -139,6 +140,7 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
+	in.IncompleteReasons = cleanOpenCodeIncompleteReasons(in.IncompleteReasons)
 	body := map[string]any{"text": in.Text}
 	if in.Type == "response" && len(in.Usage) > 0 && in.Usage[0] == '{' {
 		body["usage"] = in.Usage
@@ -146,6 +148,9 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	if in.Type == "request" && len(in.Attachments) != 0 {
 		attachments, complete := cleanOpenCodeAttachments(in.Attachments, in.Text, in.Text != originalText, in.RequestSpans, secrets)
 		in.Incomplete = in.Incomplete || !complete
+		if !complete {
+			in.IncompleteReasons = cleanOpenCodeIncompleteReasons(append(in.IncompleteReasons, "attachment_rejected"))
+		}
 		if len(attachments) != 0 {
 			body["attachments"] = attachments
 		}
@@ -170,8 +175,28 @@ func (s *Server) handleOpenCodeObservation(w http.ResponseWriter, r *http.Reques
 	}
 	assignment := modelmonitor.OpenCodeAssignment{RunID: run, AttemptID: attempt, Fence: fence, SessionID: session}
 	modelmonitor.PublishOpenCodeFor(in.Generation, assignment, in.FirstPrimarySend, modelmonitor.Event{CallID: in.CallID, Time: time.Now().UTC(), Type: in.Type, Payload: payload, Truncated: in.Truncated,
-		ConversationID: in.ConversationID, Incomplete: in.Incomplete, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans, ContextSources: in.ContextSources})
+		ConversationID: in.ConversationID, Incomplete: in.Incomplete, IncompleteReasons: in.IncompleteReasons, RequestMessages: in.RequestMessages, RequestSpans: in.RequestSpans, ContextSources: in.ContextSources})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func cleanOpenCodeIncompleteReasons(input []string) []string {
+	var result []string
+	seen := make(map[string]bool)
+	for _, reason := range input {
+		switch reason {
+		case "source_unavailable", "unsupported_structure", "opaque_reasoning", "previous_context_reference", "attachment_unavailable", "attachment_omitted", "unfinished_content", "attachment_rejected":
+		default:
+			continue
+		}
+		if !seen[reason] {
+			seen[reason] = true
+			result = append(result, reason)
+		}
+		if len(result) == 8 {
+			break
+		}
+	}
+	return result
 }
 
 func cleanOpenCodeSetting(value any, secrets []string) any {

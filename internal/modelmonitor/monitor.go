@@ -20,6 +20,7 @@ type Event struct {
 	ConversationID    string           `json:"conversation_id,omitempty"`
 	ConversationStart bool             `json:"conversation_start,omitempty"`
 	Incomplete        bool             `json:"incomplete,omitempty"`
+	IncompleteReasons []string         `json:"incomplete_reasons,omitempty"`
 	RequestMessages   []RequestMessage `json:"-"`
 	RequestSpans      []RequestSpan    `json:"request_spans,omitempty"`
 	ContextSources    []ContextSource  `json:"context_sources,omitempty"`
