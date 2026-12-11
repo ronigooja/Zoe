@@ -183,6 +183,7 @@ final class UISurfaceHistoryStoreTests: XCTestCase {
         let store = UISurfaceHistoryStore(root: root)
         let content = try JSONDecoder().decode([A2uiMessage].self, from: Data("""
         [{"version":"v0.9","updateComponents":{"surfaceId":"s","components":[
+          {"id":"root","component":"Column","children":["secretidentifier","other","image"]},
           {"id":"secretidentifier","component":"Text","text":"Café heading","variant":"h2"},
           {"id":"other","component":"CheckBox","label":"Hidden detail","value":true},
           {"id":"image","component":"Image","url":"https://example.invalid/secretimage"}]}}]
@@ -203,6 +204,72 @@ final class UISurfaceHistoryStoreTests: XCTestCase {
         XCTAssertFalse(matched)
     }
 
+    func testSearchResolvesBoundTemplateAndFunctionText() async throws {
+        let store = UISurfaceHistoryStore(root: root)
+        let content = try JSONDecoder().decode([A2uiMessage].self, from: Data("""
+        [{"version":"v0.9","createSurface":{"surfaceId":"s","catalogId":"c"}},
+         {"version":"v0.9","updateComponents":{"surfaceId":"s","components":[
+          {"id":"root","component":"Column","children":["list","formatted"]},
+          {"id":"list","component":"Column","children":{"componentId":"item","path":"/items"}},
+          {"id":"item","component":"Text","text":{"path":"name"}},
+          {"id":"formatted","component":"Text","text":{"call":"formatNumber","args":{"value":{"path":"/number"},"grouping":false}}}]}},
+         {"version":"v0.9","updateDataModel":{"surfaceId":"s","path":"/items","value":[{"name":"Résumé one"},{"name":"Second item"}]}},
+         {"version":"v0.9","updateDataModel":{"surfaceId":"s","path":"/number","value":12345}}]
+        """.utf8))
+        try await store.append(scope: scope, id: "bound", container: .window, messages: content)
+        let candidates = try await store.searchEntries(scope: scope)
+        let entry = try XCTUnwrap(candidates.first)
+        let found = await store.matches(scope: scope, entry: entry, query: "RESUME")
+        let second = await store.matches(scope: scope, entry: entry, query: "second item")
+        let formatted = await store.matches(scope: scope, entry: entry, query: "12345")
+        XCTAssertTrue(found)
+        XCTAssertTrue(second)
+        XCTAssertTrue(formatted)
+    }
+
+    @MainActor func testSearchPaginationAndOrdering() async throws {
+        let store = UISurfaceHistoryStore(root: root)
+        for index in 0..<103 { try await append(store, index) }
+        let model = UISurfaceHistoryModel(store: store, scope: { self.scope })
+        model.query = "item"
+        await model.reload()
+        XCTAssertEqual(model.entries.count, 50)
+        XCTAssertEqual(model.entries.first?.id, "entry-102")
+        XCTAssertTrue(model.hasMore)
+        await model.loadNextPage()
+        XCTAssertEqual(model.entries.count, 100)
+        XCTAssertEqual(model.entries.last?.id, "entry-3")
+        XCTAssertTrue(model.hasMore)
+        await model.loadNextPage()
+        XCTAssertEqual(model.entries.last?.id, "entry-0")
+        XCTAssertFalse(model.hasMore)
+        let deleted = try XCTUnwrap(model.entries.first)
+        await model.delete(deleted)
+        XCTAssertFalse(model.entries.contains { $0.id == deleted.id })
+        await model.clearAll()
+        XCTAssertTrue(model.entries.isEmpty)
+    }
+
+    @MainActor func testStaleSearchCannotPublish() async throws {
+        let store = UISurfaceHistoryStore(root: root)
+        try await append(store, 0)
+        let gate = SearchGate()
+        let model = UISurfaceHistoryModel(store: store, scope: { self.scope }, matcher: { _, _, term in
+            if term == "old" { await gate.wait() }
+            return term != "old"
+        })
+        model.query = "old"
+        let old = Task { await model.reload() }
+        await gate.started()
+        model.query = "new"
+        await model.reload()
+        XCTAssertEqual(model.entries.count, 1)
+        await gate.release()
+        await old.value
+        XCTAssertEqual(model.query, "new")
+        XCTAssertEqual(model.entries.count, 1)
+    }
+
     private func indexURL() throws -> URL {
         try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
             .compactMap { $0 as? URL }.first { $0.lastPathComponent == "index.json" })
@@ -216,6 +283,22 @@ final class UISurfaceHistoryStoreTests: XCTestCase {
         try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
             .compactMap { $0 as? URL }.first { $0.lastPathComponent == name })
     }
+}
+
+private actor SearchGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+    private var waiting = false
+    func wait() async {
+        waiting = true
+        observer?.resume()
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func started() async {
+        if waiting { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+    func release() { continuation?.resume(); continuation = nil }
 }
 
 private func XCTAssertThrowsErrorAsync<T>(_ expression: @autoclosure () async throws -> T, file: StaticString = #filePath, line: UInt = #line) async {

@@ -1,4 +1,5 @@
 import A2UISwiftCore
+import A2UISwiftUI
 import CryptoKit
 import Foundation
 import ZoeKit
@@ -145,26 +146,41 @@ public actor UISurfaceHistoryStore {
             text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
         if contains(record.title) { return true }
-        func textMatches(_ value: AnyCodable) -> Bool {
-            switch value {
-            case .string(let text): return contains(text)
-            case .array(let values): return values.contains(where: textMatches)
-            case .dictionary(let values):
-                return values.contains { key, value in
-                    ["text", "label", "title", "description", "placeholder", "hint"].contains(key) && textMatches(value)
-                }
-            default: return false
-            }
+        let surface = SurfaceViewModel(catalog: basicCatalog)
+        surface.processMessages(record.messages)
+        func dynamicMatches(_ value: AnyCodable, _ context: DataContext) -> Bool {
+            guard let data = try? JSONEncoder().encode(value),
+                  let dynamic = try? JSONDecoder().decode(DynamicString.self, from: data) else { return false }
+            return contains(context.resolve(dynamic))
         }
-        for message in record.messages {
-            guard case let .updateComponents(payload) = message else { continue }
-            for component in payload.components {
-                for (key, value) in component.properties where ["text", "label", "title", "description", "placeholder", "hint", "options"].contains(key) {
-                    if textMatches(value) { return true }
+        func matchesNode(_ node: ComponentNode) -> Bool {
+            let context = surface.makeDataContext(path: node.dataContextPath)
+            let component = node.instance
+            var keys: [String] = []
+            switch component.component {
+            case "Text": keys = ["text"]
+            case "TextField": keys = ["label", "value"]
+            case "CheckBox", "Slider", "DateTimeInput", "ChoicePicker": keys = ["label"]
+            case "AudioPlayer": keys = ["description"]
+            default: break
+            }
+            for key in keys {
+                if let value = component.properties[key], dynamicMatches(value, context) { return true }
+            }
+            for (collection, key) in [("options", "label"), ("tabs", "title")] {
+                if let items = component.properties[collection]?.arrayValue {
+                    for item in items {
+                        if let value = item.dictionaryValue?[key], dynamicMatches(value, context) { return true }
+                    }
                 }
             }
+            if let accessibility = node.accessibility {
+                if let label = accessibility.label, contains(context.resolve(label)) { return true }
+                if let hint = accessibility.description, contains(context.resolve(hint)) { return true }
+            }
+            return node.children.contains(where: matchesNode)
         }
-        return false
+        return surface.componentTree.map(matchesNode) ?? false
     }
 
     public func record(scope: UISurfaceHistoryScope, id: String) throws -> UISurfaceHistoryRecord {

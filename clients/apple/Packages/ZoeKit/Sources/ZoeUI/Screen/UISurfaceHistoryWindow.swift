@@ -17,6 +17,7 @@ import ZoeKit
 
     private let store: UISurfaceHistoryStore
     private let scope: () -> UISurfaceHistoryScope?
+    private let matcher: (UISurfaceHistoryScope, UISurfaceHistoryEntry, String) async -> Bool
     private var loading = false
     /// A reload starts a new generation; results from an older generation are discarded.
     private var generation = 0
@@ -27,6 +28,13 @@ import ZoeKit
     public init(store: UISurfaceHistoryStore, scope: @escaping () -> UISurfaceHistoryScope?) {
         self.store = store
         self.scope = scope
+        self.matcher = { scope, entry, query in await store.matches(scope: scope, entry: entry, query: query) }
+    }
+
+    init(store: UISurfaceHistoryStore, scope: @escaping () -> UISurfaceHistoryScope?, matcher: @escaping (UISurfaceHistoryScope, UISurfaceHistoryEntry, String) async -> Bool) {
+        self.store = store
+        self.scope = scope
+        self.matcher = matcher
     }
 
     public func reload() async {
@@ -73,7 +81,7 @@ import ZoeKit
             var matches: [UISurfaceHistoryEntry] = []
             for entry in candidates {
                 guard !Task.isCancelled, current == generation else { return }
-                if await store.matches(scope: scope, entry: entry, query: term) { matches.append(entry) }
+                if await matcher(scope, entry, term) { matches.append(entry) }
                 await Task.yield()
             }
             guard !Task.isCancelled, current == generation else { return }
