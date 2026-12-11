@@ -97,10 +97,16 @@ public struct MacSettingsView: View {
                 Section {
                     if let remoteControl = model.remoteControl {
                         MacRemoteControlRows(model: remoteControl)
-                    } else if let error = model.remoteControlError {
-                        Text(error).font(.caption).foregroundStyle(.red)
                     } else {
-                        Text("Connect to Zoe to use extensions.", bundle: .module).foregroundStyle(.secondary)
+                        MacRemoteControlPlaceholderRow()
+                            .overlay(alignment: .leading) {
+                                if let error = model.remoteControlError {
+                                    Text(error).font(.caption).foregroundStyle(.red)
+                                } else {
+                                    Text("Connect to Zoe to use extensions.", bundle: .module)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                     }
                 } header: {
                     Text("Extensions", bundle: .module)

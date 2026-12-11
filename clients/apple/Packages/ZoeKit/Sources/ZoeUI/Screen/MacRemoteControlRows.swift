@@ -48,14 +48,37 @@ struct MacRemoteControlRows: View {
     @ObservedObject var model: RemoteControlModel
 
     var body: some View {
-        ForEach(model.rows) { row in
-            MacRemoteControlRow(model: model, row: row)
+        if model.rows.isEmpty {
+            MacRemoteControlPlaceholderRow()
+        } else {
+            ForEach(model.rows) { row in
+                MacRemoteControlRow(model: model, row: row)
+            }
         }
     }
 }
 
+struct MacRemoteControlPlaceholderRow: View {
+    private static let row = RemoteControlModel.Row(
+        id: ClientMCPEntry.agentDesktop.id,
+        title: ClientMCPEntry.agentDesktop.id,
+        enabled: false,
+        status: .off,
+        idleTimeoutSeconds: ClientMCPEntry.agentDesktop.idleTimeoutSeconds,
+        launchOptions: ClientMCPEntry.agentDesktop.launchOptions,
+        permissionNeeded: nil,
+        lastError: nil
+    )
+
+    var body: some View {
+        MacRemoteControlRow(model: nil, row: Self.row)
+            .disabled(true)
+            .redacted(reason: .placeholder)
+    }
+}
+
 private struct MacRemoteControlRow: View {
-    @ObservedObject var model: RemoteControlModel
+    let model: RemoteControlModel?
     let row: RemoteControlModel.Row
     @State private var idleMinutes = ""
     @FocusState private var minutesFocused: Bool
@@ -65,7 +88,7 @@ private struct MacRemoteControlRow: View {
             HStack {
                 Toggle(isOn: Binding(
                     get: { row.enabled },
-                    set: { value in Task { await model.setEnabled(value, id: row.id) } }
+                    set: { value in Task { await model?.setEnabled(value, id: row.id) } }
                 )) {
                     Text(String(format: uiText("Enable %@"), row.title))
                 }
@@ -113,14 +136,12 @@ private struct MacRemoteControlRow: View {
                     .accessibilityLabel(uiText("Open System Settings"))
                 }
             }
-            if let error = row.lastError {
-                Text(error)
-                    .font(.caption).foregroundStyle(.red)
-            }
+            Text(row.lastError ?? " ")
+                .font(.caption).foregroundStyle(.red)
             if row.launchOptions.keys.contains("headed") {
                 Toggle(isOn: Binding(
                     get: { row.headed },
-                    set: { value in Task { await model.setLaunchOption("headed", value: value, id: row.id) } }
+                    set: { value in Task { await model?.setLaunchOption("headed", value: value, id: row.id) } }
                 )) {
                     Text("Use real mouse and keyboard (headed)", bundle: .module)
                 }
@@ -148,7 +169,7 @@ private struct MacRemoteControlRow: View {
             let clamped = RemoteControlIdleTimeout.clampedMinutes(minutes)
             idleMinutes = String(clamped)
             let seconds = RemoteControlIdleTimeout.seconds(fromMinutes: clamped)
-            Task { await model.setIdleTimeout(seconds, id: row.id) }
+            Task { await model?.setIdleTimeout(seconds, id: row.id) }
         } else {
             refreshIdleMinutes()
         }
