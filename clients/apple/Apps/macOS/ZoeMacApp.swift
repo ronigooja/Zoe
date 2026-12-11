@@ -184,7 +184,10 @@ struct ZoeMacApp {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 540), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "Settings"
             window.isReleasedWhenClosed = false
-            window.contentViewController = NSHostingController(rootView: MacSettingsView(model: model, openModelMonitor: { [weak self] in self?.showModelMonitor() }))
+            let hostingController = NSHostingController(rootView: MacSettingsView(model: model, openModelMonitor: { [weak self] in self?.showModelMonitor() }))
+            hostingController.sizingOptions = []
+            window.contentViewController = hostingController
+            window.setContentSize(NSSize(width: 520, height: 540))
             window.center()
             settingsWindow = window
         }
