@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ronigooja/Zoe/internal/modelmonitor"
 )
@@ -61,8 +62,8 @@ func TestObservedClientFallbackRouting(t *testing.T) {
 				t.Fatalf("unexpected gap at event %d", i)
 			}
 			events[i] = item.Event
-		default:
-			t.Fatalf("missing event %d", i)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for event %d", i)
 		}
 	}
 	for i, kind := range []string{"request", "error", "request", "response"} {
