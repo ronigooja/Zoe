@@ -57,7 +57,16 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as tar:
 PY
     ;;
   rm) : ;;
-  save) printf 'synthetic image\n' > "$3" ;;
+  save) python3 - "$3" <<'PY'
+import io, json, os, sys, tarfile
+config = b'{"fixture":"saved config"}'
+entries = [{'Config': 'config.json'}] * (2 if os.environ.get('FIXTURE_EXTRA_IMAGE') == 'true' else 1)
+with tarfile.open(sys.argv[1], 'w') as tar:
+    for name, data in [('manifest.json', json.dumps(entries).encode()), ('config.json', config)]:
+        entry = tarfile.TarInfo(name); entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data))
+PY
+    ;;
   version) echo 'docker fixture' ;;
   buildx) [[ "${FIXTURE_BUILD_FAIL:-false}" != true || "$2" != build ]] ;;
 esac
@@ -76,6 +85,11 @@ for name,digest in m['files'].items(): assert hashlib.sha256((root/name).read_by
 with tarfile.open(root/'server-linux-amd64.tar.gz') as tar:
     manifest=json.load(tar.extractfile('./release-manifest.json'))
     assert len(manifest['images'])==3
+    expected='sha256:'+hashlib.sha256(b'{"fixture":"saved config"}').hexdigest()
+    assert expected != 'sha256:'+'2'*64
+    assert all(value == expected for value in manifest['images'].values())
+    assert all(image['id'] == expected for image in m['images'].values())
+    assert tar.extractfile('./IMAGE_REFERENCES').read().decode().splitlines() == [expected]*3
     sums=tar.extractfile('./SHA256SUMS').read().decode()
     policy = tar.extractfile('./limits.json').read()
     assert json.loads(policy)['opening_context_runes'] == 8000
@@ -95,5 +109,7 @@ for mode in file dir; do
   if PATH="$task/shims:$PATH" FIXTURE_MODE_FAIL="$mode" bash "$task/input/deploy/linux/build-release.sh" --sha "$FIXTURE_SHA" --artifact-dir "$task/failed-$mode"; then exit 1; fi
   [[ ! -e "$task/failed-$mode" ]]
 done
-[[ "$(grep -c '^create ' "$FIXTURE_CALLS")" == 5 && "$(grep -c '^rm -f fixture-container$' "$FIXTURE_CALLS")" == 5 ]]
+if PATH="$task/shims:$PATH" FIXTURE_EXTRA_IMAGE=true bash "$task/input/deploy/linux/build-release.sh" --sha "$FIXTURE_SHA" --artifact-dir "$task/failed-extra"; then exit 1; fi
+[[ ! -e "$task/failed-extra" ]]
+[[ "$(grep -c '^create ' "$FIXTURE_CALLS")" == 8 && "$(grep -c '^rm -f fixture-container$' "$FIXTURE_CALLS")" == 8 ]]
 echo 'build-machine release layout and failure fixtures passed'

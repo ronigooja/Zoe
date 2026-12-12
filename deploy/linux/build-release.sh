@@ -104,13 +104,18 @@ PY
 done
 export RELEASE_TASK="$task" RELEASE_SHA="$sha" RELEASE_SOURCE_TREE="$source_tree"
 python3 - <<'PY'
-import hashlib, json, os, pathlib, subprocess
+import hashlib, json, os, pathlib, subprocess, tarfile
 task = pathlib.Path(os.environ['RELEASE_TASK']); root = task/'server'; sha = os.environ['RELEASE_SHA']
 images = {}
 for name in ('zoe-server', 'zoe-memory-worker', 'zoe-runner'):
     info = json.loads(subprocess.check_output(['docker', 'image', 'inspect', f'{name}:{sha}']))[0]
     assert info['Architecture'] == 'amd64' and info['Os'] == 'linux'
-    images[name] = info['Id']
+    with tarfile.open(task/'artifacts'/f'{name}.tar') as tar:
+        entries = json.load(tar.extractfile('manifest.json'))
+        if len(entries) != 1:
+            raise SystemExit('image archive must contain exactly one image')
+        config = tar.extractfile(entries[0]['Config']).read()
+        images[name] = 'sha256:' + hashlib.sha256(config).hexdigest()
 (root/'SOURCE_REVISION').write_text(sha+'\n')
 (root/'IMAGE_REFERENCES').write_text(''.join(value+'\n' for value in images.values()))
 def digest(p):
