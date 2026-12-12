@@ -38,8 +38,6 @@ Models:
   11) Test Compact model
   12) Configure Steward model (task routing and replies)
   13) Test Steward model
-  24) Configure UI_Controller model (Mac screen content and input)
-  25) Test UI_Controller model
   14) Configure Memory extraction model (24-hour batch and memory worker)
   15) Test Memory extraction model
 Voice:
@@ -52,6 +50,9 @@ Access:
 Client policy:
   22) Show client policy
   23) Set client policy
+Screen model:
+  24) Configure UI_Controller model (Mac screen content and input)
+  25) Test UI_Controller model
   0) Exit
 Select an option: `
 	if out.String() != want || errOut.Len() != 0 {
